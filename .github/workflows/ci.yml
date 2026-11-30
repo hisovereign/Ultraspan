@@ -39,7 +39,7 @@ jobs:
         run: pip install ruff
 
       - name: Run Ruff
-        run: ruff check ultraspan-gui --ignore E501,EXE001
+        run: ruff check ultraspan-gui
   eslint:
     runs-on: ubuntu-latest
     steps:
