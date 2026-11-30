@@ -1335,7 +1335,7 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
             for idx, path in enumerate(paths):
                 try:
                     pixbuf = build_media_pixbuf(gtk, path)
-                except Exception as e:  # noqa: BLE001
+                except Exception as e:
                     print(f"[thumb] fatal: {path}: {e}", file=sys.stderr)
                     continue
                 gtk['GLib'].idle_add(self._add_thumbnail_to_flowbox, path, pixbuf)
