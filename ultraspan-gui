@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import threading
+
 import gi
 
 gi.require_version('Gtk', '4.0')
@@ -1992,8 +1993,7 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
 
         delay = self._gif_iter.get_delay_time()
         # Cap at 20fps — reduces GL texture churn 3x vs a 60fps GIF
-        if delay < 50:
-            delay = 50
+        delay = max(delay, 50)
         try:
             self._gif_iter.advance(None)
         except Exception:
