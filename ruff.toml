@@ -1,0 +1,7 @@
+line-length = 100
+
+[lint]
+ignore = ["E501", "EXE001"]
+
+[lint.per-file-ignores]
+"ultraspan-gui" = ["S110", "BLE001"]
