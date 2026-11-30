@@ -2,7 +2,7 @@
 # ============================================
 # Ultraspan GTK GUI
 # ============================================
-# Version 1.5.1
+# Version 1.6.0
 # ============================================
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ import shutil
 import subprocess
 import sys
 import threading
-
 import gi
 
 gi.require_version('Gtk', '4.0')
@@ -31,7 +30,11 @@ CONFIG_FILE = os.path.join(CONFIG_DIR, 'config')
 DAEMON_CONFIG_FILE = os.path.join(CONFIG_DIR, 'video-daemon.conf')
 RANDOM_FILE = os.path.join(CONFIG_DIR, 'random')
 REFRESH_FILE = os.path.join(CONFIG_DIR, 'refresh')
-SCRIPT_PATH = shutil.which('ultraspan') or os.path.expanduser('~/.local/bin/ultraspan')
+SCRIPT_PATH = (
+    os.environ.get('ULTRASPAN_SCRIPT')
+    or shutil.which('ultraspan')
+    or os.path.expanduser('~/.local/bin/ultraspan')
+)
 DEFAULT_FOLDER = os.path.expanduser('~/Pictures/ultraspan')
 THUMBNAIL_CACHE = os.path.expanduser('~/.cache/ultraspan/thumbnails')
 DAEMON_PID_FILE = os.path.join('/run/user', str(os.getuid()), 'ultraspan', 'daemon.pid')
@@ -40,7 +43,7 @@ VIDEO_PID_FILE = os.path.join(CONFIG_DIR, 'video.pid')
 IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.webp')
 VIDEO_EXTENSIONS = ('.mp4', '.mkv', '.avi', '.mov', '.webm', '.gif')
 ALL_EXTENSIONS = IMAGE_EXTENSIONS + VIDEO_EXTENSIONS
-THUMB_W, THUMB_H = 128, 72 
+THUMB_W, THUMB_H = 128, 72
 
 
 # ----------------------------------------------------------------------
@@ -69,6 +72,8 @@ class UltraspanConfig:
             'gui_button_color': '',
             'gui_group_opacity': '0',
             'gui_skin_enabled': 'false',
+            'gui_overlay_mode': 'auto',   # auto / dark / light
+            'gui_bg_volume': '0',
             'wallpaper_folder': DEFAULT_FOLDER,
         }
         self.values = self.defaults.copy()
@@ -163,6 +168,31 @@ def write_daemon_config(updates: dict) -> None:
 def is_video_path(path: str) -> bool:
     return path.lower().endswith(VIDEO_EXTENSIONS)
 
+_AUDIO_PROBE_CACHE: dict[str, bool] = {}
+
+def media_has_audio(path: str) -> bool:
+    if not path or not path.lower().endswith(('.mp4', '.webm', '.mkv', '.mov', '.avi')):
+        return False
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        mtime = 0
+    key = f"{path}:{mtime}"
+    cached = _AUDIO_PROBE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        result = subprocess.run(
+            ['ffprobe', '-v', 'error', '-select_streams', 'a:0',
+             '-show_entries', 'stream=codec_type',
+             '-of', 'default=noprint_wrappers=1:nokey=1', path],
+            capture_output=True, text=True, timeout=5, check=False
+        )
+        has = 'audio' in result.stdout.lower()
+    except (OSError, subprocess.TimeoutExpired):
+        has = False
+    _AUDIO_PROBE_CACHE[key] = has
+    return has
 
 def get_thumbnail_path(media_path: str, size: int = 120) -> str:
     os.makedirs(THUMBNAIL_CACHE, exist_ok=True)
@@ -177,18 +207,23 @@ def get_thumbnail_path(media_path: str, size: int = 120) -> str:
 
 def generate_video_thumbnail(video_path: str, thumb_path: str,
                              w: int = THUMB_W, h: int = THUMB_H) -> bool:
-    try:
-        result = subprocess.run(
-            ['ffmpeg', '-y', '-loglevel', 'error',
-             '-ss', '1', '-i', video_path,
-             '-vframes', '1',
-             '-vf', f'scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}',
-             thumb_path],
-            capture_output=True, timeout=20, check=False
-        )
-        return result.returncode == 0 and os.path.exists(thumb_path)
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+    vf = (f'scale={w}:{h}:force_original_aspect_ratio=increase,'
+          f'crop={w}:{h}')
+    # Try 1s in, then fall back to 0s for very short clips / GIFs.
+    for ss in ('1', '0'):
+        try:
+            result = subprocess.run(
+                ['ffmpeg', '-y', '-loglevel', 'error',
+                 '-ss', ss, '-i', video_path,
+                 '-vframes', '1', '-vf', vf, thumb_path],
+                capture_output=True, timeout=20, check=False
+            )
+            if result.returncode == 0 and os.path.exists(thumb_path):
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return False
+
 
 def _cover_crop_pixbuf(gtk, src_pixbuf, target_w, target_h):
     """Scale + center-crop a pixbuf to exactly fill target_w x target_h."""
@@ -202,11 +237,9 @@ def _cover_crop_pixbuf(gtk, src_pixbuf, target_w, target_h):
     target_ratio = target_w / target_h
 
     if src_ratio > target_ratio:
-        # Source is wider — fit height, crop sides.
         new_h = target_h
         new_w = max(1, round(src_w * (target_h / src_h)))
     else:
-        # Source is taller — fit width, crop top/bottom.
         new_w = target_w
         new_h = max(1, round(src_h * (target_w / src_w)))
 
@@ -214,6 +247,7 @@ def _cover_crop_pixbuf(gtk, src_pixbuf, target_w, target_h):
     offset_x = (new_w - target_w) // 2
     offset_y = (new_h - target_h) // 2
     return scaled.new_subpixbuf(offset_x, offset_y, target_w, target_h)
+
 
 def build_media_pixbuf(gtk, path: str):
     thumb_path = get_thumbnail_path(path, size=THUMB_W)
@@ -228,7 +262,23 @@ def build_media_pixbuf(gtk, path: str):
 
     # 2. Generate fresh.
     if pixbuf is None:
-        if is_video_path(path):
+        is_gif = path.lower().endswith('.gif')
+
+        if is_gif:
+            # GdkPixbuf loads the first frame of a GIF natively — no ffmpeg needed.
+            try:
+                raw = gtk['GdkPixbuf'].Pixbuf.new_from_file_at_scale(
+                    path, THUMB_W * 2, THUMB_H * 2, True
+                )
+                pixbuf = _cover_crop_pixbuf(gtk, raw, THUMB_W, THUMB_H)
+                try:
+                    pixbuf.savev(thumb_path, 'png', [], [])
+                except (gtk['GLib'].Error, OSError):
+                    pass
+            except (gtk['GLib'].Error, OSError) as e:
+                print(f"[thumb] gif decode failed: {path}: {e}", file=sys.stderr)
+                pixbuf = None
+        elif is_video_path(path):
             if generate_video_thumbnail(path, thumb_path):
                 try:
                     pixbuf = gtk['GdkPixbuf'].Pixbuf.new_from_file(thumb_path)
@@ -238,7 +288,6 @@ def build_media_pixbuf(gtk, path: str):
                 print(f"[thumb] ffmpeg failed: {path}", file=sys.stderr)
         else:
             try:
-                # Load at a slightly larger size so the crop has quality to work with.
                 raw = gtk['GdkPixbuf'].Pixbuf.new_from_file_at_scale(
                     path, THUMB_W * 2, THUMB_H * 2, True
                 )
@@ -260,6 +309,7 @@ def build_media_pixbuf(gtk, path: str):
         pixbuf.fill(0x3a3a3aff)
     return pixbuf
 
+
 def create_spin_row(title, subtitle, min_val, max_val, step, initial, on_changed):
     gtk = GTK
     row = gtk['Adw'].ActionRow.new()
@@ -277,30 +327,73 @@ def create_spin_row(title, subtitle, min_val, max_val, step, initial, on_changed
 # ----------------------------------------------------------------------
 # Main window
 # ----------------------------------------------------------------------
-class UltraspanWindow(GTK['Adw'].PreferencesWindow):
+class UltraspanWindow(GTK['Adw'].ApplicationWindow):
     def __init__(self, app) -> None:
-        super().__init__(title="Ultraspan Settings")
+        super().__init__(application=app.app, title="Ultraspan Settings")
         self.app = app
         self.config = UltraspanConfig()
         self.set_default_size(427, 700)
+        self.set_size_request(360, 500)
 
         self.monitor_count = 0
         self._updating_widgets = False
         self._autostart_daemon_switch = None
+        self._unmax_size = (427, 700)
+        self._bg_media = None
+        self._gif_anim = None
+        self._gif_iter = None
+        self._gif_tick_id = None
+        self._current_bg_path = None
 
         # Per-mode selection state.
-        self.wallpaper_selection = None          # FlowBoxChild or None
-        self.per_monitor_selections = []         # [FlowBoxChild] with .assigned_monitor
-        self.video_selections = []               # [FlowBoxChild] with .assigned_monitor
+        self.wallpaper_selection = None
+        self.per_monitor_selections = []
+        self.video_selections = []
         self._video_paused = False
 
         self._setup_styles()
+        self._build_window()
         self._build_pages()
         self._monitor_config()
         self._monitor_daemon()
-        self.connect('notify::visible-page', self._on_visible_page_changed)
+
+        self._view_stack.connect('notify::visible-child', self._on_visible_page_changed)
+        try:
+            self.connect('notify::maximized', self._on_maximized_changed)
+        except (TypeError, AttributeError) as e:
+            print(f"[maximize] handler unavailable: {e}", file=sys.stderr)
         self._update_service_status()
         self._apply_gui_background()
+        self.connect('close-request', self._on_close_request)
+
+    def _probe_audio_async(self, path: str) -> None:
+        def worker():
+            has = media_has_audio(path)
+            GTK['GLib'].idle_add(self._on_audio_probe_done, path, has)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_audio_probe_done(self, path: str, has_audio: bool) -> bool:
+        # Ignore results for a file that's no longer the current background
+        if getattr(self, '_current_bg_path', None) != path:
+            return False
+        if hasattr(self, '_gui_bg_volume_row'):
+            self._gui_bg_volume_row.set_sensitive(has_audio)
+        return False
+
+    def _on_close_request(self, window) -> bool:
+        if self._gif_tick_id is not None:
+            try:
+                GTK['GLib'].source_remove(self._gif_tick_id)
+            except Exception:
+                pass
+            self._gif_tick_id = None
+        if self._bg_media is not None:
+            try:
+                self._bg_media.set_playing(False)
+            except Exception:
+                pass
+            self._bg_media = None
+        return False
 
     def _setup_styles(self) -> None:
         gtk = GTK
@@ -349,6 +442,83 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
             gtk['Gtk'].STYLE_PROVIDER_PRIORITY_USER
         )
 
+    # ------------------------------------------------------------------
+    # Window skeleton
+    # ------------------------------------------------------------------
+    def _build_window(self) -> None:
+        gtk = GTK
+
+        # Animated/static background layer.
+        self._bg_picture = gtk['Gtk'].Picture.new()
+        self._bg_picture.set_content_fit(gtk['Gtk'].ContentFit.COVER)
+        self._bg_picture.set_can_shrink(True)
+        self._bg_picture.set_hexpand(True)
+        self._bg_picture.set_vexpand(True)
+
+        # Content stack.
+        self._view_stack = gtk['Adw'].ViewStack.new()
+        self._view_stack.set_vexpand(True)
+        self._view_stack.set_hexpand(True)
+
+        # Title at top.
+        title_widget = gtk['Adw'].WindowTitle.new("Ultraspan Settings", "")
+        header = gtk['Adw'].HeaderBar.new()
+        header.set_title_widget(title_widget)
+
+        # Tab switcher (goes in bottom bar).
+        switcher = gtk['Adw'].ViewSwitcher.new()
+        switcher.set_stack(self._view_stack)
+        switcher.set_policy(gtk['Adw'].ViewSwitcherPolicy.WIDE)
+
+        toolbar = gtk['Adw'].ToolbarView.new()
+        toolbar.add_top_bar(header)
+
+        if hasattr(toolbar, 'add_bottom_bar'):
+            bottom_bar = gtk['Adw'].HeaderBar.new()
+            bottom_bar.set_show_start_title_buttons(False)
+            bottom_bar.set_show_end_title_buttons(False)
+            bottom_bar.set_title_widget(switcher)
+            toolbar.add_bottom_bar(bottom_bar)
+            toolbar.set_content(self._view_stack)
+        else:
+            # Fallback for libadwaita < 1.4
+            bottom_box = gtk['Gtk'].Box.new(gtk['Gtk'].Orientation.VERTICAL, 0)
+            sep = gtk['Gtk'].Separator.new(gtk['Gtk'].Orientation.HORIZONTAL)
+            bottom_box.append(sep)
+            switcher_row = gtk['Gtk'].Box.new(gtk['Gtk'].Orientation.HORIZONTAL, 0)
+            switcher_row.set_halign(gtk['Gtk'].Align.CENTER)
+            switcher_row.set_margin_top(6)
+            switcher_row.set_margin_bottom(6)
+            switcher_row.append(switcher)
+            bottom_box.append(switcher_row)
+            wrapper = gtk['Gtk'].Box.new(gtk['Gtk'].Orientation.VERTICAL, 0)
+            wrapper.append(self._view_stack)
+            wrapper.append(bottom_box)
+            toolbar.set_content(wrapper)
+
+        overlay = gtk['Gtk'].Overlay.new()
+        overlay.set_child(self._bg_picture)
+        overlay.add_overlay(toolbar)
+
+        self.set_content(overlay)
+
+    def _add_page(self, page) -> None:
+        title = page.get_title() or "Page"
+        name = title.lower().replace(' ', '-')
+        page_obj = self._view_stack.add_titled(page, name, title)
+        icon = page.get_icon_name()
+        if icon and hasattr(page_obj, 'set_icon_name'):
+            page_obj.set_icon_name(icon)
+
+    def _on_maximized_changed(self, window, pspec) -> None:
+        try:
+            if not self.is_maximized():
+                w, h = self.get_default_size()
+                if w > 0 and h > 0:
+                    self.set_default_size(w, h)
+        except (AttributeError, TypeError):
+            pass
+
     def _on_restart_video_clicked(self, btn) -> None:
         btn.set_sensitive(False)
         self._video_paused = False
@@ -387,16 +557,22 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         except (OSError, ValueError):
             return False
 
-    def _on_visible_page_changed(self, window, pspec) -> None:
-        if self.get_visible_page() == self.status_page:
-            stdout, stderr, returncode = self._run_ultraspan(["diagnose"])
+    def _on_visible_page_changed(self, stack, pspec) -> None:
+        if stack.get_visible_child() != self.status_page:
+            return
+        self.status_label.set_text("Running diagnostics…")
+
+        def run():
+            stdout, stderr, rc = self._run_ultraspan(["diagnose"])
             if stdout.strip():
-                self.status_label.set_text(stdout)
-            elif returncode == 0:
-                self.status_label.set_text("Diagnostics returned no output.")
+                msg = stdout
+            elif rc == 0:
+                msg = "Diagnostics returned no output."
             else:
-                detail = stderr.strip() if stderr.strip() else f"Exit code {returncode}"
-                self.status_label.set_text(f"Diagnostics failed:\n{detail}")
+                msg = f"Diagnostics failed:\n{stderr or f'Exit code {rc}'}"
+            GTK['GLib'].idle_add(lambda: self.status_label.set_text(msg))
+
+        threading.Thread(target=run, daemon=True).start()
 
     def _is_video_running(self) -> bool:
         if not os.path.exists(VIDEO_PID_FILE):
@@ -412,7 +588,6 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
     def _on_play_pause_clicked(self, btn) -> None:
         if not self._is_video_running():
             return
-        # Track state locally — GUI doesn't query mpv directly.
         if getattr(self, '_video_paused', False):
             self._run_ultraspan_async(["resume-video"])
             self._video_paused = False
@@ -441,7 +616,6 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         self._build_general_page(gtk)
         self._build_rotation_page(gtk)
         self._build_status_page(gtk)
-        # Apply the initial toggle state so the highlight lands on "Wallpaper".
         self._on_wallpaper_mode_toggled(self.mode_wallpaper_btn)
 
     # ------------------------------------------------------------------
@@ -451,7 +625,7 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         page = gtk['Adw'].PreferencesPage.new()
         page.set_title("Wallpapers")
         page.set_icon_name("preferences-desktop-wallpaper-symbolic")
-        self.add(page)
+        self._add_page(page)
         self._build_folder_group(gtk, page)
         self._build_images_group(gtk, page)
         self._build_monitor_group(gtk, page)
@@ -501,7 +675,6 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         self.mode_per_monitor_btn = gtk['Gtk'].ToggleButton.new_with_label("Per‑Monitor")
         self.mode_video_btn = gtk['Gtk'].ToggleButton.new_with_label("Video")
 
-        # Group them so only one is active at a time.
         self.mode_per_monitor_btn.set_group(self.mode_wallpaper_btn)
         self.mode_video_btn.set_group(self.mode_wallpaper_btn)
 
@@ -541,7 +714,6 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
             return False
         self._cat_pos -= 2
         if self._cat_pos < 0:
-            # Cat walked off the left edge — respawn at the right.
             self._cat_pos = 136
         self.cat_label.set_margin_start(self._cat_pos)
         return True
@@ -597,7 +769,6 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         self.apply_btn.add_css_class("suggested-action")
         self.apply_btn.connect('clicked', self._on_apply_clicked)
 
-        # Cat row: 80px cat slot + Apply, side by side
         cat_row = gtk['Gtk'].Box.new(gtk['Gtk'].Orientation.HORIZONTAL, 6)
         cat_row.set_halign(gtk['Gtk'].Align.END)
         cat_row.append(self._make_cat_widget(gtk))
@@ -614,7 +785,7 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         page = gtk['Adw'].PreferencesPage.new()
         page.set_title("General")
         page.set_icon_name("preferences-system-symbolic")
-        self.add(page)
+        self._add_page(page)
         self._build_display_mode_section(gtk, page)
         self._build_background_section(gtk, page)
         self._build_general_settings_section(gtk, page)
@@ -692,8 +863,8 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         page.add(group)
 
         fullscreen_row = gtk['Adw'].SwitchRow.new()
-        fullscreen_row.set_title("Pause on Fullscreen")
-        fullscreen_row.set_subtitle("Pause refresh/random when a fullscreen app is active")
+        fullscreen_row.set_title("Pause auto services on fullscreen")
+        fullscreen_row.set_subtitle("Pause background services when a fullscreen app is active")
         fullscreen_row.set_active(self.config.get_bool('fullscreen_pause'))
         fullscreen_row.connect('notify::active', self._on_fullscreen_toggled)
         group.add(fullscreen_row)
@@ -706,14 +877,6 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         workspace_row.connect('notify::active', self._on_workspace_toggled)
         group.add(workspace_row)
         self.workspace_row = workspace_row
-
-        autostart_row = gtk['Adw'].SwitchRow.new()
-        autostart_row.set_title("Start auto services on Login")
-        autostart_row.set_subtitle("Run background services automatically when you log in")
-        autostart_row.set_active(self._is_autostart_enabled())
-        autostart_row.connect('notify::active', self._on_autostart_daemon_toggled)
-        group.add(autostart_row)
-        self._autostart_daemon_switch = autostart_row
 
     def _build_video_settings_section(self, gtk, page) -> None:
         group = gtk['Adw'].PreferencesGroup.new()
@@ -729,7 +892,6 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         )
         group.add(grace_row)
 
-        # Click re-lower toggle — lives in the daemon config, not the script.
         daemon_cfg = read_daemon_config()
         current = daemon_cfg.get('click_relower', 'true').lower() in ('true', 'yes', '1', 'on')
         click_row = gtk['Adw'].SwitchRow.new()
@@ -741,7 +903,6 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         group.add(click_row)
         self.click_relower_row = click_row
 
-        # Restart row
         restart_row = gtk['Adw'].ActionRow.new()
         restart_row.set_title("Restart video")
         restart_row.set_subtitle("Reload the running video so settings changes take effect")
@@ -768,21 +929,29 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
 
     def _build_auto_services_section(self, gtk, page) -> None:
         group = gtk['Adw'].PreferencesGroup.new()
-        group.set_title("  Auto Services")
+        group.set_title("  Auto-refresh and other auto services")
         group.set_description("  Background services for per‑workspace, refresh, and random")
         page.add(group)
         self.daemon_switch = gtk['Adw'].SwitchRow.new()
         self.daemon_switch.set_title("Run background services")
-        self.daemon_switch.set_subtitle("Required for per‑workspace wallpapers and periodic services")
+        self.daemon_switch.set_subtitle("Required for per‑workspace, auto-refresh, and random services")
         self.daemon_switch.set_active(self._is_daemon_running())
         self.daemon_switch.connect('notify::active', self._on_daemon_toggled)
         group.add(self.daemon_switch)
+
+        autostart_row = gtk['Adw'].SwitchRow.new()
+        autostart_row.set_title("Start auto services on Login")
+        autostart_row.set_subtitle("Run auto-refresh and other background services automatically when you log in")
+        autostart_row.set_active(self._is_autostart_enabled())
+        autostart_row.connect('notify::active', self._on_autostart_daemon_toggled)
+        group.add(autostart_row)
+        self._autostart_daemon_switch = autostart_row
 
     def _build_rotation_page(self, gtk) -> None:
         page = gtk['Adw'].PreferencesPage.new()
         page.set_title("Rotation")
         page.set_icon_name("media-playback-start-symbolic")
-        self.add(page)
+        self._add_page(page)
 
         random_group = gtk['Adw'].PreferencesGroup.new()
         random_group.set_title("  Random Rotation")
@@ -824,7 +993,7 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         page = gtk['Adw'].PreferencesPage.new()
         page.set_title("  Status")
         page.set_icon_name("dialog-information-symbolic")
-        self.add(page)
+        self._add_page(page)
         self.status_page = page
         group = gtk['Adw'].PreferencesGroup.new()
         group.set_title("  Status")
@@ -845,13 +1014,28 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         group.set_description("  Optional skin for this settings window")
         page.add(group)
 
-        choose_bg_btn = gtk['Gtk'].Button.new_with_label("Choose menu background image")
+        choose_bg_btn = gtk['Gtk'].Button.new_with_label("Choose menu background (image, GIF, or video)")
         choose_bg_btn.set_halign(gtk['Gtk'].Align.FILL)
         choose_bg_btn.set_hexpand(True)
         choose_bg_btn.set_margin_top(16)
         choose_bg_btn.set_margin_bottom(16)
         choose_bg_btn.connect('clicked', self._on_choose_gui_background_clicked)
         group.add(choose_bg_btn)
+
+        volume_row = gtk['Adw'].ActionRow.new()
+        volume_row.set_title("Background volume")
+        volume_row.set_subtitle("Audio for the video background")
+        volume_scale = gtk['Gtk'].Scale.new_with_range(
+            gtk['Gtk'].Orientation.HORIZONTAL, 0, 100, 1)
+        volume_scale.set_value(self.config.get_int('gui_bg_volume'))
+        volume_scale.set_hexpand(True)
+        volume_scale.connect('value-changed', self._on_gui_bg_volume_changed)
+        volume_row.add_suffix(volume_scale)
+        volume_row.set_activatable_widget(volume_scale)
+        volume_row.set_sensitive(False)   # enabled once a video with audio loads
+        group.add(volume_row)
+        self._gui_bg_volume_scale = volume_scale
+        self._gui_bg_volume_row = volume_row
 
         font_row = gtk['Adw'].ActionRow.new()
         font_row.set_title("Font color picker")
@@ -873,7 +1057,7 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
 
         opacity_row = gtk['Adw'].ActionRow.new()
         opacity_row.set_title("Group overlay opacity")
-        opacity_row.set_subtitle("Darken group backgrounds for readability")
+        opacity_row.set_subtitle("Dim group backgrounds for readability")
         opacity_scale = gtk['Gtk'].Scale.new_with_range(gtk['Gtk'].Orientation.HORIZONTAL, 0.0, 1.0, 0.05)
         opacity_scale.set_value(float(self.config.get('gui_group_opacity') or '0'))
         opacity_scale.set_hexpand(True)
@@ -882,6 +1066,26 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         opacity_row.set_activatable_widget(opacity_scale)
         group.add(opacity_row)
         self._gui_group_opacity_scale = opacity_scale
+
+        overlay_row = gtk['Adw'].ComboRow.new()
+        overlay_row.set_title("Overlay tint")
+        overlay_row.set_subtitle("Color of the dimming layer behind groups")
+        model = gtk['Gtk'].StringList.new(["auto", "dark", "light"])
+        overlay_row.set_model(model)
+        overlay_row.set_selected(self._get_index(model, self.config.get('gui_overlay_mode')))
+        overlay_row.connect('notify::selected', self._on_gui_overlay_mode_changed)
+        group.add(overlay_row)
+        self._gui_overlay_row = overlay_row
+
+        reset_row = gtk['Adw'].ActionRow.new()
+        reset_row.set_title("Reset colors")
+        reset_row.set_subtitle("Clear font and button overrides, back to theme")
+        reset_btn = gtk['Gtk'].Button.new_with_label("Reset")
+        reset_btn.set_valign(gtk['Gtk'].Align.CENTER)
+        reset_btn.connect('clicked', self._on_reset_gui_colors_clicked)
+        reset_row.add_suffix(reset_btn)
+        reset_row.set_activatable_widget(reset_btn)
+        group.add(reset_row)
 
         self._gui_bg_switch = gtk['Adw'].SwitchRow.new()
         self._gui_bg_switch.set_title("Use custom background")
@@ -896,7 +1100,6 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
     def _on_wallpaper_mode_toggled(self, btn) -> None:
         if not btn.get_active():
             return
-        # Move the suggested-action class to whichever toggle is active.
         for b in (self.mode_wallpaper_btn, self.mode_per_monitor_btn, self.mode_video_btn):
             if b.get_active():
                 b.add_css_class("suggested-action")
@@ -913,12 +1116,10 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
             if mode == 'video':
                 child.set_visible(is_vid)
             else:
-                # Wallpaper and Per-Monitor show everything.
                 child.set_visible(True)
             child = child.get_next_sibling()
 
     def _refresh_selection_highlight(self) -> None:
-        # Clear selection CSS on every child first.
         child = self.wallpaper_flowbox.get_first_child()
         while child is not None:
             child.remove_css_class('selected')
@@ -926,7 +1127,6 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
                 child.badge_label.set_visible(False)
                 child.badge_label.set_text("")
             child = child.get_next_sibling()
-        # Re-apply for the current mode.
         mode = self._current_mode()
         if mode == 'wallpaper':
             if self.wallpaper_selection is not None:
@@ -967,7 +1167,6 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         child.add_css_class('selected')
 
     def _handle_per_monitor_click(self, child) -> None:
-        # Deselect if already selected.
         if child in self.per_monitor_selections:
             self.per_monitor_selections.remove(child)
             child.remove_css_class('selected')
@@ -975,15 +1174,15 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
                 child.badge_label.set_visible(False)
                 child.badge_label.set_text("")
             return
-            
+
         if len(self.per_monitor_selections) >= self.monitor_count:
             return
-            
+
         used = {c.assigned_monitor for c in self.per_monitor_selections}
         free = next((i for i in range(self.monitor_count) if i not in used), None)
         if free is None:
             return
-            
+
         child.assigned_monitor = free
         self.per_monitor_selections.append(child)
         child.add_css_class('selected')
@@ -992,7 +1191,6 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
             child.badge_label.set_visible(True)
 
     def _handle_video_click(self, child) -> None:
-        # Deselect if already selected.
         if child in self.video_selections:
             self.video_selections.remove(child)
             child.remove_css_class('selected')
@@ -1021,7 +1219,6 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
             if self.monitor_count == 0:
                 return
             nxt = (child.assigned_monitor + 1) % self.monitor_count
-            # Skip monitors taken by other selected items.
             for _ in range(self.monitor_count):
                 if nxt not in used:
                     break
@@ -1043,6 +1240,9 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
     # Apply
     # ------------------------------------------------------------------
     def _on_apply_clicked(self, btn) -> None:
+        if not os.path.isfile(SCRIPT_PATH) or not os.access(SCRIPT_PATH, os.X_OK):
+            self._flash_button(btn, "ultraspan not found")
+            return
         mode = self._current_mode()
         config_mode = self.config.get('mode')
         cmd_list = []
@@ -1062,7 +1262,6 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         elif mode == 'per_monitor':
             if not self.per_monitor_selections:
                 return
-            # Build a list of "none" for every monitor, then fill in the assigned ones.
             slot_paths = ["none"] * self.monitor_count
             for c in self.per_monitor_selections:
                 p = getattr(c, 'path', None)
@@ -1087,7 +1286,6 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         if not cmd_list:
             return
 
-        # Start the cat walker + lock the button while work happens
         self._start_cat()
         btn.set_sensitive(False)
 
@@ -1118,14 +1316,12 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         except OSError:
             files = []
 
-        # Clear existing.
         child = self.wallpaper_flowbox.get_first_child()
         while child is not None:
             nxt = child.get_next_sibling()
             self.wallpaper_flowbox.remove(child)
             child = nxt
 
-        # Clearing the grid invalidates any selection state.
         self.wallpaper_selection = None
         self.per_monitor_selections = []
         self.video_selections = []
@@ -1138,7 +1334,7 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
             for idx, path in enumerate(paths):
                 try:
                     pixbuf = build_media_pixbuf(gtk, path)
-                except Exception as e:  # noqa: BLE001 — one bad file must not kill the whole thumbnail pass
+                except Exception as e:  # noqa: BLE001
                     print(f"[thumb] fatal: {path}: {e}", file=sys.stderr)
                     continue
                 gtk['GLib'].idle_add(self._add_thumbnail_to_flowbox, path, pixbuf)
@@ -1176,7 +1372,8 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         overlay.add_overlay(badge)
 
         if child.is_video:
-            vid_tag = gtk['Gtk'].Label.new("VIDEO")
+            badge_text = "GIF" if path.lower().endswith('.gif') else "VIDEO"
+            vid_tag = gtk['Gtk'].Label.new(badge_text)
             vid_tag.set_halign(gtk['Gtk'].Align.END)
             vid_tag.set_valign(gtk['Gtk'].Align.START)
             vid_tag.set_margin_end(4)
@@ -1198,12 +1395,10 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         vbox.append(label)
         child.set_child(vbox)
 
-        # Main click gesture on the child.
         click_gesture = gtk['Gtk'].GestureClick.new()
         click_gesture.connect('pressed', self._on_child_clicked, child)
         child.add_controller(click_gesture)
 
-        # Separate gesture on the badge. Capture phase so it wins over the child.
         badge_gesture = gtk['Gtk'].GestureClick.new()
         badge_gesture.set_propagation_phase(gtk['Gtk'].PropagationPhase.CAPTURE)
         badge_gesture.connect('pressed', self._handle_badge_click, child)
@@ -1216,7 +1411,6 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         self.wallpaper_flowbox.append(child)
         child.add_css_class('wallpaper-child')
 
-        # Apply current mode filter to the new child immediately.
         mode = self._current_mode()
         if mode == 'video':
             child.set_visible(child.is_video)
@@ -1234,32 +1428,90 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
     # ------------------------------------------------------------------
     def _populate_monitor_list(self) -> None:
         gtk = GTK
+        # Clear existing
         for _ in range(1000):
             child = self.monitor_list_box.get_first_child()
             if child is None:
                 break
             self.monitor_list_box.remove(child)
+
+        # Show loading state while detection runs
+        loading = gtk['Gtk'].Label.new("Detecting monitors…")
+        loading.set_xalign(0.0)
+        self.monitor_list_box.append(loading)
+
+        def worker():
+            names = self._detect_monitors()
+            GTK['GLib'].idle_add(self._on_monitors_detected, names)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _detect_monitors(self) -> list[str]:
+        """Detect connected monitors. Prefers xrandr (matches the bash
+        script's own detection so per-monitor indices line up). Falls back
+        to GDK on Wayland-only sessions where xrandr is unavailable."""
+        if shutil.which('xrandr'):
+            try:
+                result = subprocess.run(
+                    ['xrandr', '--listmonitors'],
+                    capture_output=True, text=True, timeout=3, check=False
+                )
+                if result.returncode == 0:
+                    monitors = []
+                    for line in result.stdout.splitlines()[1:]:
+                        parts = line.split()
+                        if len(parts) >= 4:
+                            monitors.append(parts[-1])
+                    if monitors:
+                        return monitors
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+        # Wayland fallback via GDK
         try:
-            result = subprocess.run(['xrandr', '--listmonitors'],
-                                    capture_output=True, text=True, timeout=5, check=False)
-            lines = result.stdout.splitlines()
-            monitors = []
-            for line in lines[1:]:
-                parts = line.split()
-                monitors.append(parts[-1] if len(parts) >= 4 else line.strip())
-        except (OSError, subprocess.TimeoutExpired):
-            monitors = []
+            display = GTK['Gdk'].Display.get_default()
+            if display is not None:
+                model = display.get_monitors()
+                names = []
+                for i in range(model.get_n_items()):
+                    monitor = model.get_item(i)
+                    label = monitor.get_model() if monitor is not None else None
+                    names.append(label or f"Monitor {i+1}")
+                return names
+        except Exception:
+            pass
+        return []
+
+    def _on_monitors_detected(self, monitors: list[str]) -> bool:
+        gtk = GTK
+        # Clear loading label
+        child = self.monitor_list_box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.monitor_list_box.remove(child)
+            child = nxt
+
         self.monitor_count = len(monitors)
-        # Clean up selections that reference disconnected monitors
-        self.per_monitor_selections = [c for c in self.per_monitor_selections if c.assigned_monitor < self.monitor_count]
-        self.video_selections = [c for c in self.video_selections if c.assigned_monitor < self.monitor_count]
+        # Drop selections referencing monitors that no longer exist
+        self.per_monitor_selections = [
+            c for c in self.per_monitor_selections
+            if c.assigned_monitor < self.monitor_count
+        ]
+        self.video_selections = [
+            c for c in self.video_selections
+            if c.assigned_monitor < self.monitor_count
+        ]
+
         if not monitors:
-            self.monitor_list_box.append(gtk['Gtk'].Label.new("No monitors detected"))
-            return
+            self.monitor_list_box.append(
+                gtk['Gtk'].Label.new("No monitors detected"))
+            return False
+
         for i, name in enumerate(monitors):
             lbl = gtk['Gtk'].Label.new(f"{i+1}: {name}")
             lbl.set_xalign(0.0)
             self.monitor_list_box.append(lbl)
+        return False
 
     # ------------------------------------------------------------------
     # Autostart
@@ -1279,11 +1531,15 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         if enabled:
             os.makedirs(os.path.dirname(autostart_file), exist_ok=True)
             os.makedirs(os.path.dirname(helper_path), exist_ok=True)
-            script_path = shutil.which('ultraspan') or os.path.expanduser('~/.local/bin/ultraspan')
+            resolved = (
+                os.environ.get('ULTRASPAN_SCRIPT')
+                or shutil.which('ultraspan')
+                or os.path.expanduser('~/.local/bin/ultraspan')
+            )
             with open(helper_path, 'w') as f:
                 f.write("#!/bin/bash\n")
                 f.write("sleep 3\n")
-                f.write(f"setsid nohup {script_path} daemon >/dev/null 2>&1 &\n")
+                f.write(f"setsid nohup {resolved} daemon >/dev/null 2>&1 &\n")
             os.chmod(helper_path, 0o755)
             with open(autostart_file, 'w') as f:
                 f.write("[Desktop Entry]\n")
@@ -1302,6 +1558,8 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
     # Config signal handlers
     # ------------------------------------------------------------------
     def _on_backend_changed(self, row, *args) -> None:
+        if getattr(self, '_updating_widgets', False):
+            return
         val = row.get_model().get_string(row.get_selected())
         self.config.set('backend', val)
         self._run_ultraspan_async(["set-config", "backend", val])
@@ -1328,14 +1586,12 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
             return
         val = row.get_model().get_string(row.get_selected())
         self.config.set('mode', val)
-        # No command — applies on the next Apply click.
 
     def _on_bg_type_changed(self, row, *args) -> None:
         if getattr(self, '_updating_widgets', False):
             return
         val = row.get_model().get_string(row.get_selected())
         self.config.set('bg_type', val)
-        # No command — applies on the next Apply click.
 
     def _on_blur_changed(self, scale, *args) -> None:
         if getattr(self, '_updating_widgets', False):
@@ -1348,7 +1604,6 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         self._blur_timeout = None
         val = int(scale.get_value())
         self.config.set('blur', str(val))
-        # No command — the new value applies on the next Apply click.
         return False
 
     def _on_color_changed(self, btn, *args) -> None:
@@ -1356,9 +1611,10 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
             return
         color = btn.props.rgba.to_string()
         self.config.set('color', color)
-        # No command — applies on the next Apply click.
 
     def _on_fullscreen_grace_changed(self, spin, *args) -> None:
+        if getattr(self, '_updating_widgets', False):
+            return
         val = int(spin.get_value())
         self.config.set('fullscreen_grace_seconds', str(val))
         self._run_ultraspan_async(["set-config", "fullscreen_grace_seconds", str(val)])
@@ -1402,6 +1658,8 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
             self._populate_wallpaper_list_async()
 
     def _on_random_interval_changed(self, spin, *args) -> None:
+        if getattr(self, '_updating_widgets', False):
+            return
         val = int(spin.get_value())
         self.config.set('random_interval', str(val))
         self._run_ultraspan_async(["interval", str(val)])
@@ -1414,11 +1672,15 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         self._run_ultraspan_async(["set-config", "multi_random", str(val).lower()])
 
     def _on_refresh_interval_changed(self, spin, *args) -> None:
+        if getattr(self, '_updating_widgets', False):
+            return
         val = int(spin.get_value())
         self.config.set('refresh_interval', str(val))
         self._run_ultraspan_async(["set-config", "refresh_interval", str(val)])
 
     def _on_random_daemon_toggled(self, switch, *args) -> None:
+        if getattr(self, '_updating_widgets', False):
+            return
         active = switch.get_active()
         if active:
             folder = self.config.get('wallpaper_folder')
@@ -1428,6 +1690,37 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         else:
             self._run_ultraspan_async(["random-stop"])
         GTK['GLib'].timeout_add(500, self._update_service_status)
+
+    def _check_script_available(self) -> bool:
+        if os.path.isfile(SCRIPT_PATH) and os.access(SCRIPT_PATH, os.X_OK):
+            return False
+
+        if hasattr(self, 'apply_btn'):
+            self.apply_btn.set_sensitive(False)
+            self.apply_btn.set_tooltip_text(
+                f"ultraspan CLI not found at {SCRIPT_PATH}")
+
+        gtk = GTK
+        msg = (
+            f"The ultraspan command was not found at:\n\n{SCRIPT_PATH}\n\n"
+            "Wallpaper operations require the ultraspan script. "
+            "Install it, or set ULTRASPAN_SCRIPT to point at it."
+        )
+        try:
+            # libadwaita 1.5+
+            dialog = gtk['Adw'].AlertDialog.new("Ultraspan CLI not found", msg)
+            dialog.add_response("ok", "OK")
+            dialog.present(self)
+        except AttributeError:
+            # libadwaita < 1.5
+            dialog = gtk['Adw'].MessageDialog.new(
+                transient_for=self, modal=True,
+                text="Ultraspan CLI not found",
+                secondary_text=msg,
+            )
+            dialog.add_response("ok", "OK")
+            dialog.present()
+        return False
 
     def _update_service_status(self) -> None:
         random_running = os.path.exists(RANDOM_FILE)
@@ -1451,13 +1744,31 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
     def _on_gui_group_opacity_changed(self, scale, *args) -> None:
         if getattr(self, '_updating_widgets', False):
             return
+        if getattr(self, '_opacity_timeout', None):
+            GTK['GLib'].source_remove(self._opacity_timeout)
+        self._opacity_timeout = GTK['GLib'].timeout_add(
+            400, self._commit_gui_group_opacity, scale)
+
+    def _commit_gui_group_opacity(self, scale):
+        self._opacity_timeout = None
         self.config.set('gui_group_opacity', str(scale.get_value()))
         self._apply_gui_background()
+        return False
 
     def _on_choose_gui_background_clicked(self, btn) -> None:
         gtk = GTK
         dialog = gtk['Gtk'].FileDialog.new()
-        dialog.set_title("Select Background Image")
+        dialog.set_title("Select Background Image or GIF")
+
+        filters = gtk['Gio'].ListStore.new(gtk['Gtk'].FileFilter)
+        f = gtk['Gtk'].FileFilter.new()
+        f.set_name("Images, GIFs, and short videos")
+        f.add_mime_type("image/*")
+        f.add_mime_type("video/*")
+        filters.append(f)
+        dialog.set_filters(filters)
+        dialog.set_default_filter(f)
+
         dialog.open(self, None, self._on_gui_background_file_response)
 
     def _on_gui_background_file_response(self, dialog, result) -> None:
@@ -1466,11 +1777,15 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
             file = dialog.open_finish(result)
         except gtk['GLib'].Error:
             return
-        if file:
-            self.config.set('gui_background', file.get_path())
+        if not file:
+            return
+        self.config.set('gui_background', file.get_path())
+        if hasattr(self, '_gui_bg_switch') and not self._gui_bg_switch.get_active():
+            # Toggling on fires _on_gui_background_toggled → _apply_gui_background
+            self._gui_bg_switch.set_active(True)
+        else:
+            # Switch already on (or absent) — apply directly
             self._apply_gui_background()
-            if hasattr(self, '_gui_bg_switch'):
-                self._gui_bg_switch.set_active(True)
 
     def _on_gui_background_toggled(self, row, *args) -> None:
         if getattr(self, '_updating_widgets', False):
@@ -1478,53 +1793,329 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
         self.config.set('gui_skin_enabled', str(row.get_active()).lower())
         self._apply_gui_background()
 
+    def _on_gui_bg_volume_changed(self, scale, *args) -> None:
+        if getattr(self, '_updating_widgets', False):
+            return
+        if getattr(self, '_bg_volume_timeout', None):
+            GTK['GLib'].source_remove(self._bg_volume_timeout)
+        self._bg_volume_timeout = GTK['GLib'].timeout_add(
+            200, self._commit_gui_bg_volume, scale)
+
+    def _commit_gui_bg_volume(self, scale):
+        self._bg_volume_timeout = None
+        vol = int(scale.get_value())
+        self.config.set('gui_bg_volume', str(vol))
+        if self._bg_media is not None:
+            try:
+                self._bg_media.set_volume(vol / 100.0)
+            except Exception:
+                pass
+        return False
+
     def _on_gui_font_color_changed(self, btn, *args) -> None:
         if getattr(self, '_updating_widgets', False):
             return
+        if getattr(self, '_font_color_timeout', None):
+            GTK['GLib'].source_remove(self._font_color_timeout)
+        self._font_color_timeout = GTK['GLib'].timeout_add(
+            400, self._commit_gui_font_color, btn)
+
+    def _commit_gui_font_color(self, btn):
+        self._font_color_timeout = None
         self.config.set('gui_font_color', btn.props.rgba.to_string())
         self._apply_gui_background()
+        return False
 
     def _on_gui_button_color_changed(self, btn, *args) -> None:
         if getattr(self, '_updating_widgets', False):
             return
+        if getattr(self, '_button_color_timeout', None):
+            GTK['GLib'].source_remove(self._button_color_timeout)
+        self._button_color_timeout = GTK['GLib'].timeout_add(
+            400, self._commit_gui_button_color, btn)
+
+    def _commit_gui_button_color(self, btn):
+        self._button_color_timeout = None
         self.config.set('gui_button_color', btn.props.rgba.to_string())
         self._apply_gui_background()
+        return False
+
+    def _on_gui_overlay_mode_changed(self, row, *args) -> None:
+        if getattr(self, '_updating_widgets', False):
+            return
+        val = row.get_model().get_string(row.get_selected())
+        self.config.set('gui_overlay_mode', val)
+        self._apply_gui_background()
+
+    def _on_reset_gui_colors_clicked(self, btn) -> None:
+        self._updating_widgets = True
+        try:
+            self.config.set('gui_font_color', '')
+            self.config.set('gui_button_color', '')
+            rgba = GTK['Gdk'].RGBA()
+            rgba.parse('#000000')
+            if hasattr(self, '_gui_font_color_btn'):
+                self._gui_font_color_btn.props.rgba = rgba
+            if hasattr(self, '_gui_button_color_btn'):
+                self._gui_button_color_btn.props.rgba = rgba
+        finally:
+            self._updating_widgets = False
+        self._apply_gui_background()
+
+    def _set_background_media(self, path: str) -> None:
+        # Skip if the same path is already loaded and displaying.
+        # Prevents the config-file-monitor from reloading the GIF
+        # every time any unrelated setting changes.
+        if (path
+                and path == getattr(self, '_current_bg_path', None)
+                and self._bg_picture.get_paintable() is not None):
+            return
+        # Tear down previous animated content.
+        if self._gif_tick_id is not None:
+            try:
+                GTK['GLib'].source_remove(self._gif_tick_id)
+            except Exception:
+                pass
+            self._gif_tick_id = None
+        self._gif_anim = None
+        self._gif_iter = None
+
+        if self._bg_media is not None:
+            try:
+                self._bg_media.set_playing(False)
+            except Exception:
+                pass
+            self._bg_media = None
+
+        self._current_bg_path = path 
+
+        if not path or not os.path.isfile(path):
+            self._bg_picture.set_paintable(None)
+            return
+
+        lower = path.lower()
+
+        # Animated GIF via GdkPixbuf (no GStreamer required).
+        if lower.endswith('.gif'):
+            if hasattr(self, '_gui_bg_volume_row'):
+                self._gui_bg_volume_row.set_sensitive(False)
+
+            try:
+                anim = GTK['GdkPixbuf'].PixbufAnimation.new_from_file(path)
+            except GTK['GLib'].Error as e:
+                print(f"[bg] gif load failed: {e}", file=sys.stderr)
+                self._bg_picture.set_paintable(None)
+                return
+
+            if anim.is_static_image():
+                pixbuf = anim.get_static_image()
+                if pixbuf is not None:
+                    self._bg_picture.set_paintable(
+                        GTK['Gdk'].Texture.new_for_pixbuf(pixbuf))
+                return
+
+            self._gif_anim = anim
+            self._gif_iter = anim.get_iter(None)
+            self._gif_tick()
+            return
+
+        # Video via Gtk.MediaFile (needs GStreamer).
+        if lower.endswith(('.mp4', '.webm', '.mkv', '.mov', '.avi')):
+            # Volume row starts off; enabled later if the probe finds audio
+            if hasattr(self, '_gui_bg_volume_row'):
+                self._gui_bg_volume_row.set_sensitive(False)
+
+            try:
+                media = GTK['Gtk'].MediaFile.new_for_filename(path)
+                media.set_loop(True)
+                media.set_volume(self.config.get_int('gui_bg_volume') / 100.0)
+                media.set_playing(True)
+                self._bg_picture.set_paintable(media)
+                self._bg_media = media
+                self._probe_audio_async(path)   # fire and forget
+                return
+            except Exception as e:
+                print(f"[bg] media failed: {e}", file=sys.stderr)
+            # ... existing ffmpeg fallback continues unchanged
+
+            # Fall back to first frame via ffmpeg.
+            try:
+                os.makedirs(THUMBNAIL_CACHE, exist_ok=True)
+            except OSError:
+                pass
+            frame_path = os.path.join(THUMBNAIL_CACHE, "bg_video_frame.png")
+            try:
+                subprocess.run(
+                    ['ffmpeg', '-y', '-loglevel', 'error', '-ss', '0',
+                     '-i', path, '-vframes', '1', frame_path],
+                    capture_output=True, timeout=10, check=False
+                )
+                if os.path.exists(frame_path):
+                    self._bg_picture.set_filename(frame_path)
+                    return
+            except Exception as e:
+                print(f"[bg] ffmpeg fallback failed: {e}", file=sys.stderr)
+
+            self._bg_picture.set_paintable(None)
+            return
+
+        # Static image.
+        if hasattr(self, '_gui_bg_volume_row'):
+            self._gui_bg_volume_row.set_sensitive(False)
+        try:
+            self._bg_picture.set_filename(path)
+        except Exception as e:
+            print(f"[bg] load failed: {e}", file=sys.stderr)
+            self._bg_picture.set_paintable(None)
+
+    def _gif_tick(self) -> bool:
+        if self._gif_iter is None:
+            return False
+
+        pixbuf = self._gif_iter.get_pixbuf()
+        if pixbuf is not None:
+            # Cap resolution — a 4K GIF wastes 99% of GPU memory
+            # when displayed in a 427x700 window.
+            pw, ph = pixbuf.get_width(), pixbuf.get_height()
+            if pw > 1024 or ph > 1024:
+                ratio = min(1024 / pw, 1024 / ph)
+                new_w = max(1, int(pw * ratio))
+                new_h = max(1, int(ph * ratio))
+                pixbuf = pixbuf.scale_simple(
+                    new_w, new_h, GTK['GdkPixbuf'].InterpType.BILINEAR)
+            try:
+                self._bg_picture.set_paintable(
+                    GTK['Gdk'].Texture.new_for_pixbuf(pixbuf))
+            except Exception as e:
+                print(f"[bg] gif tick failed: {e}", file=sys.stderr)
+                return False
+
+        delay = self._gif_iter.get_delay_time()
+        # Cap at 20fps — reduces GL texture churn 3x vs a 60fps GIF
+        if delay < 50:
+            delay = 50
+        try:
+            self._gif_iter.advance(None)
+        except Exception:
+            pass
+        self._gif_tick_id = GTK['GLib'].timeout_add(delay, self._gif_tick)
+        return False
 
     def _apply_gui_background(self, force_off: bool = False) -> None:
         if not hasattr(self, '_background_provider'):
             return
-        if force_off or not self.config.get_bool('gui_skin_enabled'):
+
+        enabled = not force_off and self.config.get_bool('gui_skin_enabled')
+        if not enabled:
+            if self._gif_tick_id is not None:
+                try:
+                    GTK['GLib'].source_remove(self._gif_tick_id)
+                except Exception:
+                    pass
+                self._gif_tick_id = None
+            self._gif_anim = None
+            self._gif_iter = None
+            if self._bg_media is not None:
+                try:
+                    self._bg_media.set_playing(False)
+                except Exception:
+                    pass
+                self._bg_media = None
+            if hasattr(self, '_bg_picture'):
+                self._bg_picture.set_paintable(None)
+            self._current_bg_path = None  # reset so re-enabling reloads cleanly
             self._background_provider.load_from_data(b'')
             self.remove_css_class('ultraspan-window')
+            if hasattr(self, '_gui_bg_volume_row'):
+                self._gui_bg_volume_row.set_sensitive(False)
             return
 
         bg_image = self.config.get('gui_background')
         font_color = self.config.get('gui_font_color')
         button_color = self.config.get('gui_button_color')
-        group_opacity = float(self.config.get('gui_group_opacity') or '0')
+
+        try:
+            group_opacity = float(self.config.get('gui_group_opacity') or '0')
+        except (TypeError, ValueError):
+            group_opacity = 0.0
+        group_opacity = max(0.0, min(1.0, group_opacity))
+
+        style_manager = GTK['Adw'].StyleManager.get_default()
+        is_dark = style_manager.get_dark()
+        overlay_mode = (self.config.get('gui_overlay_mode') or 'auto').lower()
+        if overlay_mode == 'dark':
+            is_dark = True
+        elif overlay_mode == 'light':
+            is_dark = False
+        overlay_rgb = '0, 0, 0' if is_dark else '255, 255, 255'
+
+        has_image = bool(bg_image and os.path.isfile(bg_image))
+        if hasattr(self, '_bg_picture'):
+            self._set_background_media(bg_image if has_image else '')
 
         parts = []
-        if bg_image and os.path.isfile(bg_image):
-            parts.append(
-                'window.ultraspan-window {'
-                f' background-image: url("file://{bg_image}");'
-                ' background-size: cover;'
-                ' background-position: center;'
-                ' }'
-            )
-        if font_color:
-            parts.append(f'window.ultraspan-window * {{ color: {font_color}; }}')
-        if button_color:
-            parts.append(f'window.ultraspan-window button {{ background-color: {button_color}; }}')
-        if group_opacity > 0:
-            parts.append(f'window.ultraspan-window preferencesgroup {{ background-color: rgba(0, 0, 0, {group_opacity}); }}')
 
+        # Let the background picture show through the content.
+        if has_image:
+            parts.append('''
+                window.ultraspan-window .background,
+                window.ultraspan-window stack,
+                window.ultraspan-window preferencespage,
+                window.ultraspan-window preferencespage scrolledwindow,
+                window.ultraspan-window preferencespage viewport,
+                window.ultraspan-window preferencespage box {
+                    background: transparent;
+                }
+            ''')
+
+        if font_color:
+            parts.append(f'''
+                window.ultraspan-window .title,
+                window.ultraspan-window .subtitle,
+                window.ultraspan-window .heading,
+                window.ultraspan-window .body,
+                window.ultraspan-window .caption,
+                window.ultraspan-window popover label,
+                window.ultraspan-window popover modelbutton,
+                window.ultraspan-window popover menuitem,
+                window.ultraspan-window dropdown label,
+                window.ultraspan-window combobox label,
+                window.ultraspan-window viewswitcher button label,
+                window.ultraspan-window headerbar label {{
+                    color: {font_color};
+                }}
+            ''')
+
+        if button_color:
+            parts.append(
+                f'window.ultraspan-window button '
+                f'{{ background-color: {button_color}; }}'
+            )
+
+        if group_opacity > 0:
+            parts.append(
+                f'''
+                window.ultraspan-window preferencesgroup {{
+                    background-color: rgba({overlay_rgb}, {group_opacity});
+                }}
+                window.ultraspan-window preferencesgroup box,
+                window.ultraspan-window preferencesgroup list,
+                window.ultraspan-window preferencesgroup listbox,
+                window.ultraspan-window preferencesgroup .boxed-list,
+                window.ultraspan-window preferencesgroup .card,
+                window.ultraspan-window preferencesgroup row {{
+                    background-color: transparent;
+                }}
+                '''
+            )
         if parts:
             self.add_css_class('ultraspan-window')
         else:
             self.remove_css_class('ultraspan-window')
 
-        self._background_provider.load_from_data(''.join(parts).encode() if parts else b'')
+        self._background_provider.load_from_data(
+            ''.join(parts).encode() if parts else b''
+            )
 
     # ------------------------------------------------------------------
     # Utilities
@@ -1535,13 +2126,75 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
                 return i
         return 0
 
+    # Commands that process user-supplied files (ImageMagick, ffmpeg slicing)
+    # and are safe to run inside a bounded systemd scope. Control commands
+    # (daemon start/stop, pause/resume, signal sends) deliberately excluded:
+    # they need to persist or fork beyond the scope's lifetime.
+    _SANDBOXED_COMMANDS = frozenset({
+        'set',
+        'set-media',
+        'set-video',
+        'set-video-on',
+        'set-video-per-monitor',
+        'set-video-span',
+    })
+
     def _run_ultraspan(self, args: list[str]):
+        if not args:
+            return "", "", 1
+
+        if not os.path.isfile(SCRIPT_PATH) or not os.access(SCRIPT_PATH, os.X_OK):
+            return "", f"ultraspan not found at {SCRIPT_PATH}", 127
+
+        if args[0] in self._SANDBOXED_COMMANDS and shutil.which('systemd-run'):
+            # Pre-create the two paths the sandbox needs writable
+            try:
+                run_dir = f'/run/user/{os.getuid()}/ultraspan'
+                os.makedirs(run_dir, exist_ok=True)
+                lock_path = f'/run/user/{os.getuid()}/ultraspan.lock'
+                if not os.path.exists(lock_path):
+                    open(lock_path, 'a').close()
+            except OSError:
+                pass
+            result = self._exec(self._build_sandboxed_cmd(args), 120)
+            # systemd-run exit 1 with a "Failed to..." stderr means the scope
+            # couldn't start (no user session, dbus issue). Fall back to
+            # unsandboxed so the user isn't blocked — process still runs,
+            # just without hardening.
+            if result[2] == 1 and result[1].startswith('Failed to'):
+                print(f"[sandbox] scope failed, falling back: {result[1][:120]}",
+                      file=sys.stderr)
+                return self._exec([SCRIPT_PATH] + args, 120)
+            return result
+
+        return self._exec([SCRIPT_PATH] + args, 120)
+
+    def _build_sandboxed_cmd(self, args: list[str]) -> list[str]:
+        cache_dir = os.path.expanduser('~/.cache/ultraspan')
+        return [
+            'systemd-run', '--user', '--pipe', '--wait', '--quiet', '--collect',
+            '--property=NoNewPrivileges=yes',
+            '--property=PrivateTmp=yes',
+            '--property=ProtectSystem=strict',
+            '--property=ProtectHome=read-only',
+            f'--property=ReadWritePaths={CONFIG_DIR}',
+            f'--property=ReadWritePaths={cache_dir}',
+            f'--property=ReadWritePaths=/run/user/{os.getuid()}/ultraspan',
+            f'--property=ReadWritePaths=/run/user/{os.getuid()}/ultraspan.lock',
+            '--property=RestrictAddressFamilies=AF_UNIX',
+            '--property=RestrictRealtime=yes',
+            '--property=LockPersonality=yes',
+            '--property=SystemCallArchitectures=native',
+            SCRIPT_PATH,
+        ] + args
+
+    def _exec(self, cmd: list[str], timeout: int):
         try:
             result = subprocess.run(
-                [SCRIPT_PATH] + args,
+                cmd,
                 capture_output=True,
                 text=True,
-                timeout=120,
+                timeout=timeout,
                 check=False,
                 stdin=subprocess.DEVNULL,
             )
@@ -1607,13 +2260,27 @@ class UltraspanWindow(GTK['Adw'].PreferencesWindow):
                 rgba.parse(self.config.get('gui_button_color') or '#000000')
                 self._gui_button_color_btn.props.rgba = rgba
 
+            if hasattr(self, '_gui_overlay_row') and self._gui_overlay_row is not None:
+                self._gui_overlay_row.set_selected(
+                    self._get_index(self._gui_overlay_row.get_model(),
+                                    self.config.get('gui_overlay_mode'))
+                )
+
+            if hasattr(self, '_gui_bg_volume_scale') and self._gui_bg_volume_scale is not None:
+                new_vol = self.config.get_int('gui_bg_volume')
+                if int(self._gui_bg_volume_scale.get_value()) != new_vol:
+                    self._gui_bg_volume_scale.set_value(new_vol)
+
             if self._autostart_daemon_switch is not None:
                 auto = self._is_autostart_enabled()
                 if self._autostart_daemon_switch.get_active() != auto:
                     self._autostart_daemon_switch.set_active(auto)
 
             if hasattr(self, '_gui_group_opacity_scale') and self._gui_group_opacity_scale is not None:
-                new_op = float(self.config.get('gui_group_opacity') or '0')
+                try:
+                    new_op = float(self.config.get('gui_group_opacity') or '0')
+                except (TypeError, ValueError):
+                    new_op = 0.0
                 if abs(self._gui_group_opacity_scale.get_value() - new_op) > 0.001:
                     self._gui_group_opacity_scale.set_value(new_op)
 
@@ -1690,10 +2357,10 @@ class UltraspanApp:
     def do_activate(self, app) -> None:
         if not self.window:
             self.window = UltraspanWindow(self)
-            self.app.add_window(self.window)
         self.window.present()
         gtk = GTK
         gtk['GLib'].idle_add(self.window._populate_wallpaper_list_async)
+        gtk['GLib'].idle_add(self.window._check_script_available)
 
     def run(self, args: list[str]) -> int:
         return self.app.run(args)
