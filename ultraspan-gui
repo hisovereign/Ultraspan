@@ -2,7 +2,7 @@
 # ============================================
 # Ultraspan GTK GUI
 # ============================================
-# Version 1.6.0
+# Version 1.6.1
 # ============================================
 
 from __future__ import annotations
@@ -75,6 +75,7 @@ class UltraspanConfig:
             'gui_skin_enabled': 'false',
             'gui_overlay_mode': 'auto',   # auto / dark / light
             'gui_bg_volume': '0',
+            'gui_bg_color': '',
             'wallpaper_folder': DEFAULT_FOLDER,
         }
         self.values = self.defaults.copy()
@@ -353,6 +354,8 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         self._video_paused = False
 
         self._setup_styles()
+        self._load_user_css()
+
         self._build_window()
         self._build_pages()
         self._monitor_config()
@@ -366,6 +369,22 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         self._update_service_status()
         self._apply_gui_background()
         self.connect('close-request', self._on_close_request)
+
+    def _load_user_css(self) -> None:
+        user_css = os.path.expanduser('~/.config/ultraspan/gtk.css')
+        if not os.path.isfile(user_css):
+            return
+        provider = GTK['Gtk'].CssProvider.new()
+        try:
+            provider.load_from_path(user_css)
+        except Exception as e:
+            print(f"[user-css] failed to load {user_css}: {e}", file=sys.stderr)
+            return
+        GTK['Gtk'].StyleContext.add_provider_for_display(
+            GTK['Gdk'].Display.get_default(),
+            provider,
+            GTK['Gtk'].STYLE_PROVIDER_PRIORITY_USER + 1,
+        )
 
     def _probe_audio_async(self, path: str) -> None:
         def worker():
@@ -1022,6 +1041,23 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         choose_bg_btn.set_margin_bottom(16)
         choose_bg_btn.connect('clicked', self._on_choose_gui_background_clicked)
         group.add(choose_bg_btn)
+
+        clear_bg_btn = gtk['Gtk'].Button.new_with_label("Clear background image")
+        clear_bg_btn.set_halign(gtk['Gtk'].Align.FILL)
+        clear_bg_btn.set_hexpand(True)
+        clear_bg_btn.set_margin_bottom(8)
+        clear_bg_btn.connect('clicked', self._on_clear_gui_background_clicked)
+        group.add(clear_bg_btn)
+
+        bg_color_row = gtk['Adw'].ActionRow.new()
+        bg_color_row.set_title("Background color")
+        bg_color_row.set_subtitle("Solid color shown when no image is set")
+        bg_color_btn = self._create_color_button(
+            self.config.get('gui_bg_color'), self._on_gui_bg_color_changed)
+        bg_color_row.add_suffix(bg_color_btn)
+        bg_color_row.set_activatable_widget(bg_color_btn)
+        group.add(bg_color_row)
+        self._gui_bg_color_btn = bg_color_btn
 
         volume_row = gtk['Adw'].ActionRow.new()
         volume_row.set_title("Background volume")
@@ -1756,6 +1792,11 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         self._apply_gui_background()
         return False
 
+    def _on_clear_gui_background_clicked(self, btn) -> None:
+        self.config.set('gui_background', '')
+        self._current_bg_path = None
+        self._apply_gui_background()
+
     def _on_choose_gui_background_clicked(self, btn) -> None:
         gtk = GTK
         dialog = gtk['Gtk'].FileDialog.new()
@@ -1813,6 +1854,26 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
                 pass
         return False
 
+    def _on_gui_bg_color_changed(self, btn, *args) -> None:
+        if getattr(self, '_updating_widgets', False):
+            return
+        if getattr(self, '_bg_color_timeout', None):
+            GTK['GLib'].source_remove(self._bg_color_timeout)
+        self._bg_color_timeout = GTK['GLib'].timeout_add(
+            400, self._commit_gui_bg_color, btn)
+
+    def _commit_gui_bg_color(self, btn):
+        self._bg_color_timeout = None
+        self.config.set('gui_bg_color', btn.props.rgba.to_string())
+        # A picked color replaces the image — otherwise the image wins
+        self.config.set('gui_background', '')
+        self._current_bg_path = None
+        if hasattr(self, '_gui_bg_switch') and not self._gui_bg_switch.get_active():
+            self._gui_bg_switch.set_active(True)
+        else:
+            self._apply_gui_background()
+        return False
+
     def _on_gui_font_color_changed(self, btn, *args) -> None:
         if getattr(self, '_updating_widgets', False):
             return
@@ -1853,15 +1914,37 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         try:
             self.config.set('gui_font_color', '')
             self.config.set('gui_button_color', '')
+            self.config.set('gui_bg_color', '')
             rgba = GTK['Gdk'].RGBA()
             rgba.parse('#000000')
             if hasattr(self, '_gui_font_color_btn'):
                 self._gui_font_color_btn.props.rgba = rgba
             if hasattr(self, '_gui_button_color_btn'):
                 self._gui_button_color_btn.props.rgba = rgba
+            if hasattr(self, '_gui_bg_color_btn'):
+                self._gui_bg_color_btn.props.rgba = rgba
         finally:
             self._updating_widgets = False
         self._apply_gui_background()
+
+    def _set_solid_color_paintable(self, color_str: str) -> None:
+        try:
+            rgba = GTK['Gdk'].RGBA()
+            if not rgba.parse(color_str):
+                print(f"[bg] color parse failed: {color_str!r}", file=sys.stderr)
+                return
+            pixbuf = GTK['GdkPixbuf'].Pixbuf.new(
+                GTK['GdkPixbuf'].Colorspace.RGB, False, 8, 32, 32)
+            r = int(rgba.red * 255)
+            g = int(rgba.green * 255)
+            b = int(rgba.blue * 255)
+            a = int(rgba.alpha * 255)
+            pixbuf.fill((r << 24) | (g << 16) | (b << 8) | a)
+            self._bg_picture.set_paintable(
+                GTK['Gdk'].Texture.new_for_pixbuf(pixbuf))
+            self._current_bg_path = f'__color__:{color_str}'
+        except Exception as e:
+            print(f"[bg] color paint failed: {e}", file=sys.stderr)
 
     def _set_background_media(self, path: str) -> None:
         # Skip if the same path is already loaded and displaying.
@@ -1937,7 +2020,6 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
                 return
             except Exception as e:
                 print(f"[bg] media failed: {e}", file=sys.stderr)
-            # ... existing ffmpeg fallback continues unchanged
 
             # Fall back to first frame via ffmpeg.
             try:
@@ -2031,6 +2113,7 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
             return
 
         bg_image = self.config.get('gui_background')
+        bg_color = (self.config.get('gui_bg_color') or '').strip()
         font_color = self.config.get('gui_font_color')
         button_color = self.config.get('gui_button_color')
 
@@ -2052,11 +2135,22 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         has_image = bool(bg_image and os.path.isfile(bg_image))
         if hasattr(self, '_bg_picture'):
             self._set_background_media(bg_image if has_image else '')
+            if bg_color and not has_image:
+                self._set_solid_color_paintable(bg_color)
 
         parts = []
 
-        # Let the background picture show through the content.
-        if has_image:
+        # Override Libadwaita's internal theme variables so hardcoded widgets
+        # (like the X button hover and sliders) use our custom button color.
+        if button_color:
+            parts.append(f'''
+                @define-color accent_bg_color {button_color};
+                @define-color accent_color {button_color};
+                @define-color accent_fg_color white;
+            ''')
+
+        # Let the background picture (or solid color pixbuf) show through content
+        if has_image or bg_color:
             parts.append('''
                 window.ultraspan-window .background,
                 window.ultraspan-window stack,
@@ -2070,27 +2164,53 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
 
         if font_color:
             parts.append(f'''
+                window.ultraspan-window label,
                 window.ultraspan-window .title,
                 window.ultraspan-window .subtitle,
                 window.ultraspan-window .heading,
                 window.ultraspan-window .body,
                 window.ultraspan-window .caption,
+                window.ultraspan-window button label,
+                window.ultraspan-window row label,
+                window.ultraspan-window viewswitcher button label,
                 window.ultraspan-window popover label,
                 window.ultraspan-window popover modelbutton,
                 window.ultraspan-window popover menuitem,
                 window.ultraspan-window dropdown label,
                 window.ultraspan-window combobox label,
-                window.ultraspan-window viewswitcher button label,
                 window.ultraspan-window headerbar label {{
                     color: {font_color};
                 }}
             ''')
 
         if button_color:
-            parts.append(
-                f'window.ultraspan-window button '
-                f'{{ background-color: {button_color}; }}'
-            )
+            parts.append(f'''
+                window.ultraspan-window button {{
+                    background-color: {button_color};
+                }}
+                window.ultraspan-window switch:checked,
+                window.ultraspan-window switch:checked trough {{
+                    background-color: {button_color};
+                }}
+                window.ultraspan-window headerbar windowcontrols button.close,
+                window.ultraspan-window headerbar windowcontrols button.close:hover,
+                window.ultraspan-window headerbar windowcontrols button.close:active {{
+                    background-color: {button_color};
+                    background-image: none;
+                    background-size: 0;
+                    box-shadow: none;
+                    border: none;
+                    outline: none;
+                    transition: none;
+                }}
+                /* Sliders: the filled track and the knob */
+                window.ultraspan-window scale trough highlight {{
+                    background-color: {button_color};
+                }}
+                window.ultraspan-window scale slider {{
+                    background-color: {button_color};
+                }}
+            ''')
 
         if group_opacity > 0:
             parts.append(
@@ -2259,6 +2379,15 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
                 rgba = gtk['Gdk'].RGBA()
                 rgba.parse(self.config.get('gui_button_color') or '#000000')
                 self._gui_button_color_btn.props.rgba = rgba
+
+            if hasattr(self, '_gui_bg_color_btn') and self._gui_bg_color_btn is not None:
+                rgba = gtk['Gdk'].RGBA()
+                color = self.config.get('gui_bg_color')
+                if color:
+                    rgba.parse(color)
+                else:
+                    rgba.parse('#000000')
+                self._gui_bg_color_btn.props.rgba = rgba
 
             if hasattr(self, '_gui_overlay_row') and self._gui_overlay_row is not None:
                 self._gui_overlay_row.set_selected(
