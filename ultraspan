@@ -4,7 +4,7 @@ set -u
 # ============================================
 # Ultraspan - Ultimate Multi-Monitor Wallpaper Utility
 # ============================================
-# Version 6.1.0
+# Version 6.1.1
 # ============================================
 
 # ----------------------------------------------------------------------
@@ -140,7 +140,7 @@ _launch_daemon_hardened() {
     done
 
     echo ""
-    log "WARN" "Daemon did not write PID file within 10s; check journalctl --user -u 'lightning-bug-*'"
+    log "WARN" "Daemon did not write PID file within 10s; check journalctl --user -u 'lightning-bug-*'" >&2
     return 1
 }
 
@@ -900,7 +900,10 @@ set_video_per_monitor_wallpaper() {
     log "INFO" "Starting video daemon in per-monitor mode with $# video(s)"
     local pid
     pid="$(_launch_daemon_hardened "$daemon" --per-monitor "$@")"
-
+    if [[ -z "$pid" ]]; then
+        log "ERROR" "Failed to start video daemon (per-monitor). Check journalctl."
+        return 1
+    fi
     echo "$pid" > "$VIDEO_PID_FILE"
     log "INFO" "Per-monitor video wallpaper started (PID $pid)"
     return 0
@@ -996,6 +999,10 @@ set_video_span_wallpaper() {
     log "INFO" "Launching ${#files[@]} slice(s) via daemon --per-monitor"
     local pid
     pid="$(_launch_daemon_hardened "$daemon" --per-monitor "${files[@]}")"
+    if [[ -z "$pid" ]]; then
+        log "ERROR" "Failed to start video daemon (span). Check journalctl."
+        return 1
+    fi
     echo "$pid" > "$VIDEO_PID_FILE"
     log "INFO" "Spanning video (pre-cut) started (PID $pid)"
     return 0
@@ -1041,6 +1048,10 @@ set_video_on_wallpaper() {
     log "INFO" "Starting daemon with --on ${on_args[*]}"
     local pid
     pid="$(_launch_daemon_hardened "$daemon" --on "${on_args[@]}")"
+    if [[ -z "$pid" ]]; then
+        log "ERROR" "Failed to start video daemon (--on). Check journalctl."
+        return 1
+    fi
     echo "$pid" > "$VIDEO_PID_FILE"
     log "INFO" "Video(s) on selected monitors started (PID $pid)"
     return 0
@@ -1165,9 +1176,9 @@ resume_video_wallpaper() {
 # Mixed media: images and videos per monitor
 # ----------------------------------------------------------------------
 _is_video_media() {
-    local file="$1"
+    local file="${1,,}"  # Force lowercase
     case "$file" in
-        *.mp4|*.mkv|*.avi|*.mov|*.webm|*.gif|*.MP4|*.MKV|*.AVI|*.MOV|*.WEBM)
+        *.mp4|*.mkv|*.avi|*.mov|*.webm|*.gif)
             return 0
             ;;
         *)
@@ -1288,6 +1299,10 @@ set_mixed_media_wallpaper() {
         log "INFO" "All entries are videos; using daemon per-monitor mode"
         local pid
         pid="$(_launch_daemon_hardened "$daemon" --per-monitor "${video_paths[@]}")"
+        if [[ -z "$pid" ]]; then
+            log "ERROR" "Failed to start video daemon (mixed all-video). Check journalctl."
+            return 1
+        fi
         echo "$pid" > "$VIDEO_PID_FILE"
         log "INFO" "Per-monitor video wallpaper started (PID $pid)"
         return 0
@@ -1349,6 +1364,10 @@ set_mixed_media_wallpaper() {
     log "INFO" "Starting daemon with --on ${on_args[*]}"
     local pid
     pid="$(_launch_daemon_hardened "$daemon" --on "${on_args[@]}")"
+    if [[ -z "$pid" ]]; then
+        log "ERROR" "Failed to start video daemon (mixed --on). Check journalctl."
+        return 1
+    fi
     echo "$pid" > "$VIDEO_PID_FILE"
     log "INFO" "Mixed media wallpaper started (PID $pid)"
     return 0
@@ -2486,7 +2505,7 @@ _handle_restore() {
 # Main dispatcher
 # ----------------------------------------------------------------------
 main() {
-    mkdir -p "$CONFIG_DIR" "$CACHE_DIR" "$PID_DIR"
+    mkdir -p "$CONFIG_DIR" "$CACHE_DIR" "$PID_DIR" "$HOME/.cache/mpv"
 
     load_config
     if [[ "${CONFIG[per_workspace]}" == "true" ]]; then
