@@ -414,23 +414,45 @@ struct Crop {
 }
 
 fn compute_crop(mon: &Monitor, span: &Span, vw: u32, vh: u32) -> Result<Crop, String> {
-    let crop_x = ((mon.x - span.min_x) as f64 / span.total_w as f64 * vw as f64) as i32;
-    let crop_y = ((mon.y - span.min_y) as f64 / span.total_h as f64 * vh as f64) as i32;
-    let crop_w = (mon.w as f64 / span.total_w as f64 * vw as f64) as i32;
-    let crop_h = (mon.h as f64 / span.total_h as f64 * vh as f64) as i32;
+    let is_portrait = false;
+
+    let (crop_x, crop_y, crop_w, crop_h) = if is_portrait {
+        // --- Portrait / Phone Video: Slice Horizontally (Top to Bottom) ---
+        let rel_x = (mon.x - span.min_x) as f64 / span.total_w as f64;
+        let num_monitors = (span.total_w / mon.w).max(1) as f64;
+
+        let c_w = vw as i32;
+        let c_h = (vh as f64 / num_monitors) as i32;
+        let c_x = 0;
+        
+        // Clamp so the final slice doesn't go past the bottom of the video
+        let mut c_y = (rel_x * vh as f64) as i32;
+        if c_y + c_h > vh as i32 {
+            c_y = (vh as i32 - c_h).max(0);
+        }
+
+        (c_x, c_y, c_w, c_h)
+    } else {
+        // --- Landscape Video: Standard Vertical Slice (Left to Right) ---
+        let mut c_x = ((mon.x - span.min_x) as f64 / span.total_w as f64 * vw as f64) as i32;
+        let mut c_y = ((mon.y - span.min_y) as f64 / span.total_h as f64 * vh as f64) as i32;
+        let c_w = (mon.w as f64 / span.total_w as f64 * vw as f64) as i32;
+        let c_h = (mon.h as f64 / span.total_h as f64 * vh as f64) as i32;
+
+        // Clamp to prevent going off the edge of the video
+        if c_x + c_w > vw as i32 { c_x = (vw as i32 - c_w).max(0); }
+        if c_y + c_h > vh as i32 { c_y = (vh as i32 - c_h).max(0); }
+
+        (c_x, c_y, c_w, c_h)
+    };
 
     if crop_w < MIN_CROP_DIMENSION {
-        return Err(format!(
-            "crop width {} too small (need >= {}) for monitor {}x{} at {},{}, video {}x{}",
-            crop_w, MIN_CROP_DIMENSION, mon.w, mon.h, mon.x, mon.y, vw, vh
-        ));
+        return Err(format!("crop width {} too small", crop_w));
     }
     if crop_h < MIN_CROP_DIMENSION {
-        return Err(format!(
-            "crop height {} too small (need >= {}) for monitor {}x{} at {},{}, video {}x{}",
-            crop_h, MIN_CROP_DIMENSION, mon.w, mon.h, mon.x, mon.y, vw, vh
-        ));
+        return Err(format!("crop height {} too small", crop_h));
     }
+
     Ok(Crop { x: crop_x, y: crop_y, w: crop_w, h: crop_h })
 }
 
@@ -454,6 +476,8 @@ fn get_monitors() -> Result<Vec<Monitor>, Box<dyn std::error::Error>> {
     if v.is_empty() {
         return Err("no monitors found".into());
     }
+    // Sort monitors left-to-right based on X coordinate
+    v.sort_by_key(|m| m.x);
     Ok(v)
 }
 
@@ -484,17 +508,43 @@ fn get_video_dimensions(f: &str) -> Result<(u32, u32), Box<dyn std::error::Error
         .args(&[
             "-v", "error",
             "-select_streams", "v:0",
-            "-show_entries", "stream=width,height",
-            "-of", "default=noprint_wrappers=1:nokey=1",
+            "-show_entries", "stream=width,height:stream_tags=rotate:stream_side_data=rotation",
+            "-of", "default=noprint_wrappers=1",
             f,
         ])
         .output()?;
     let s = String::from_utf8_lossy(&out.stdout);
-    let l: Vec<&str> = s.trim().lines().collect();
-    if l.len() < 2 {
+    
+    let mut width = 0;
+    let mut height = 0;
+    let mut rotation = 0;
+
+    for line in s.lines() {
+        if let Some((key, val)) = line.split_once('=') {
+            let key = key.trim();
+            let val = val.trim();
+            match key {
+                "width" => width = val.parse().unwrap_or(0),
+                "height" => height = val.parse().unwrap_or(0),
+                "rotate" | "rotation" => rotation = val.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+
+    if width == 0 || height == 0 {
         return Err("ffprobe dims missing".into());
     }
-    Ok((l[0].parse()?, l[1].parse()?))
+
+    // Normalize rotation to 0-359 (ffprobe can output -90)
+    let rotation = (rotation + 360) % 360;
+
+    // If rotated 90 or 270 degrees, swap width and height
+    if rotation == 90 || rotation == 270 {
+        Ok((height, width))
+    } else {
+        Ok((width, height))
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -546,8 +596,15 @@ fn run_daemon(
         if mpv.is_null() {
             return Err("mpv_create failed".into());
         }
-        configure_mpv(mpv, p.crop.as_ref(), window, cfg)?;
-        load_video(mpv, &p.video_path)?;
+        
+        if let Err(e) = configure_mpv(mpv, p.crop.as_ref(), mon.w, mon.h, window, cfg) {
+            unsafe { mpv_terminate_destroy(mpv); }
+            return Err(e);
+        }
+        if let Err(e) = load_video(mpv, &p.video_path) {
+            unsafe { mpv_terminate_destroy(mpv); }
+            return Err(e);
+        }
 
         videos.push(VideoWindow {
             wid: window,
@@ -1030,6 +1087,8 @@ fn spawn_click_watcher(window_ids: Vec<u32>) -> Result<(), Box<dyn std::error::E
 fn configure_mpv(
     mpv: *mut mpv_handle,
     crop: Option<&Crop>,
+    win_w: u16,
+    win_h: u16,
     wid: u32,
     cfg: &Config,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1045,6 +1104,7 @@ fn configure_mpv(
     set_mpv_option_string(mpv, "vo", &cfg.vo)?;
     set_mpv_option_string(mpv, "hwdec", &cfg.hwdec)?;
     set_mpv_option_string(mpv, "scale", &cfg.scale)?;
+    set_mpv_option_string(mpv, "panscan", "1.0")?;
     set_mpv_option_string(mpv, "video-sync", "display-resample")?;
     set_mpv_option_string(mpv, "framedrop", &cfg.framedrop)?;
     set_mpv_option_string(mpv, "dscale", &cfg.scale)?;
@@ -1065,7 +1125,8 @@ fn configure_mpv(
 
     match crop {
         Some(c) => {
-            let vf = format!("crop={}:{}:{}:{}", c.w, c.h, c.x, c.y);
+            // Crop the slice, then force-scale it to the monitor's exact dimensions
+            let vf = format!("crop={}:{}:{}:{},scale={}:{}", c.w, c.h, c.x, c.y, win_w, win_h);
             set_mpv_option_string(mpv, "vf", &vf)?;
         }
         None => {
