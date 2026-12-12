@@ -2096,7 +2096,7 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
                         print(f"[bg] >>> MediaFile Error: {err.message}", file=sys.stderr)
                         is_broken = True
                     elif media.get_width() == 0:
-                        print(f"[bg] >>> MediaFile loaded but width is 0 (Renderer Bug).", file=sys.stderr)
+                        print("[bg] >>> MediaFile loaded but width is 0 (Renderer Bug).", file=sys.stderr)
                         is_broken = True
                         
                     if is_broken:
