@@ -2,7 +2,7 @@
 # ============================================
 # Ultraspan GTK GUI
 # ============================================
-# Version 1.6.3
+# Version 1.6.4
 # ============================================
 
 from __future__ import annotations
@@ -217,6 +217,7 @@ def generate_video_thumbnail(video_path: str, thumb_path: str,
         try:
             result = subprocess.run(
                 ['ffmpeg', '-y', '-loglevel', 'error',
+                 '-threads', '1',  # <-- Add this to prevent CPU starvation
                  '-ss', ss, '-i', video_path,
                  '-vframes', '1', '-vf', vf, thumb_path],
                 capture_output=True, timeout=20, check=False
@@ -368,7 +369,8 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         except (TypeError, AttributeError) as e:
             print(f"[maximize] handler unavailable: {e}", file=sys.stderr)
         self._update_service_status()
-        self._apply_gui_background()
+        # Wait 500ms after the window is drawn before loading the heavy background
+        GTK['GLib'].timeout_add(500, lambda: self._apply_gui_background() or False)
         self.connect('close-request', self._on_close_request)
 
     def _load_user_css(self) -> None:
@@ -1437,13 +1439,19 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         paths = [os.path.join(folder, f) for f in files]
 
         def load() -> None:
+            import time
             for idx, path in enumerate(paths):
                 try:
                     pixbuf = build_media_pixbuf(gtk, path)
                 except Exception as e:
                     print(f"[thumb] fatal: {path}: {e}", file=sys.stderr)
                     continue
+                
+                # Tell the main thread to add the thumbnail
                 gtk['GLib'].idle_add(self._add_thumbnail_to_flowbox, path, pixbuf)
+                
+                # Sleep for 15 milliseconds to prevent flooding the GTK main loop
+                time.sleep(0.015)
 
         threading.Thread(target=load, daemon=True).start()
 
@@ -2045,16 +2053,22 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         lower = path.lower()
 
         # Animated GIF via GdkPixbuf (no GStreamer required).
+        # Animated GIF via GdkPixbuf (no GStreamer required).
         if lower.endswith('.gif'):
             if hasattr(self, '_gui_bg_volume_row'):
                 self._gui_bg_volume_row.set_sensitive(False)
 
-            try:
-                anim = GTK['GdkPixbuf'].PixbufAnimation.new_from_file(path)
-            except GTK['GLib'].Error as e:
-                print(f"[bg] gif load failed: {e}", file=sys.stderr)
-                self._bg_picture.set_paintable(None)
-                return
+            def _load_gif_worker():
+                try:
+                    # Load the GIF in a background thread
+                    anim = GTK['GdkPixbuf'].PixbufAnimation.new_from_file(path)
+                    GTK['GLib'].idle_add(self._on_gif_loaded, path, anim)
+                except GTK['GLib'].Error as e:
+                    print(f"[bg] gif load failed: {e}", file=sys.stderr)
+                    GTK['GLib'].idle_add(self._on_gif_load_failed)
+
+            threading.Thread(target=_load_gif_worker, daemon=True).start()
+            return
 
             if anim.is_static_image():
                 pixbuf = anim.get_static_image()
@@ -2095,20 +2109,17 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
                     if err is not None:
                         print(f"[bg] >>> MediaFile Error: {err.message}", file=sys.stderr)
                         is_broken = True
-                    elif media.get_width() == 0:
+                    elif media.get_intrinsic_width() == 0:  # <--- FIXED HERE
                         print("[bg] >>> MediaFile loaded but width is 0 (Renderer Bug).", file=sys.stderr)
                         is_broken = True
                         
                     if is_broken:
                         print("[bg] >>> Triggering GIF fallback...", file=sys.stderr)
-                        gif_path = self._transcode_video_to_gif(path)
-                        if gif_path:
-                            self._set_background_media(gif_path)
+                        self._transcode_video_to_gif(path)
                     else:
-                        print(f"[bg] >>> Video playing normally (Width: {media.get_width()})", file=sys.stderr)
+                        print(f"[bg] >>> Video playing normally (Width: {media.get_intrinsic_width()})", file=sys.stderr)
                     return False
                 
-                # Wait 2 seconds for the VM to fully process the video
                 GTK['GLib'].timeout_add(2000, _check_video_dimensions)
                 return
 
@@ -2161,28 +2172,57 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         self._gif_tick_id = GTK['GLib'].timeout_add(delay, self._gif_tick)
         return False
 
+    def _on_gif_loaded(self, path: str, anim) -> bool:
+        if getattr(self, '_current_bg_path', None) != path:
+            return False
+
+        if anim.is_static_image():
+            pixbuf = anim.get_static_image()
+            if pixbuf is not None:
+                self._bg_picture.set_paintable(
+                    GTK['Gdk'].Texture.new_for_pixbuf(pixbuf))
+            return False
+
+        self._gif_anim = anim
+        self._gif_iter = anim.get_iter(None)
+        self._gif_tick()
+        return False
+
+    def _on_gif_load_failed(self) -> bool:
+        self._bg_picture.set_paintable(None)
+        return False
+
     def _transcode_video_to_gif(self, video_path: str) -> str:
-        cache_dir = os.path.expanduser('~/.cache/ultraspan')
-        os.makedirs(cache_dir, exist_ok=True)
-        gif_path = os.path.join(cache_dir, "bg_fallback.gif")
-        
-        print(f"[bg] >>> Transcoding video to GIF fallback: {video_path}", file=sys.stderr)
-        try:
-            res = subprocess.run([
-                'ffmpeg', '-y', '-loglevel', 'error',
-                '-t', '10', '-i', video_path,
-                '-vf', "scale='min(640,iw)':-1,fps=10",
-                '-loop', '0', gif_path
-            ], capture_output=True, text=True, timeout=30, check=False)
+        def _worker():
+            cache_dir = os.path.expanduser('~/.cache/ultraspan')
+            os.makedirs(cache_dir, exist_ok=True)
+            gif_path = os.path.join(cache_dir, "bg_fallback.gif")
             
-            if res.returncode != 0:
-                print(f"[bg] >>> ffmpeg failed: {res.stderr}", file=sys.stderr)
-            elif os.path.exists(gif_path) and os.path.getsize(gif_path) > 0:
-                print(f"[bg] >>> GIF created successfully: {gif_path}", file=sys.stderr)
-                return gif_path
-        except Exception as e:
-            print(f"[bg] >>> GIF transcode failed: {e}", file=sys.stderr)
+            print(f"[bg] >>> Transcoding video to GIF fallback in background: {video_path}", file=sys.stderr)
+            try:
+                res = subprocess.run([
+                    'ffmpeg', '-y', '-loglevel', 'error',
+                    '-threads', '2',  # <-- Limit CPU
+                    '-t', '10', '-i', video_path,
+                    '-vf', "scale='min(640,iw)':-1,fps=10",
+                    '-loop', '0', gif_path
+                ], capture_output=True, text=True, timeout=30, check=False)
+                
+                if res.returncode != 0:
+                    print(f"[bg] >>> ffmpeg failed: {res.stderr}", file=sys.stderr)
+                elif os.path.exists(gif_path) and os.path.getsize(gif_path) > 0:
+                    print(f"[bg] >>> GIF created successfully: {gif_path}", file=sys.stderr)
+                    GTK['GLib'].idle_add(self._on_gif_transcode_done, video_path, gif_path)
+            except Exception as e:
+                print(f"[bg] >>> GIF transcode failed: {e}", file=sys.stderr)
+
+        threading.Thread(target=_worker, daemon=True).start()
         return ""
+
+    def _on_gif_transcode_done(self, original_video_path: str, gif_path: str) -> bool:
+        if getattr(self, '_current_bg_path', None) == original_video_path:
+            self._set_background_media(gif_path)
+        return False
 
     def _apply_gui_background(self, force_off: bool = False) -> None:
         if not hasattr(self, '_background_provider'):
