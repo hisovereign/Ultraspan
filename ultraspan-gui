@@ -369,8 +369,8 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         except (TypeError, AttributeError) as e:
             print(f"[maximize] handler unavailable: {e}", file=sys.stderr)
         self._update_service_status()
-        # Wait 500ms after the window is drawn before loading the heavy background
-        GTK['GLib'].timeout_add(500, lambda: self._apply_gui_background() or False)
+        # Wait 50ms after the window is drawn before loading the heavy background
+        GTK['GLib'].timeout_add(50, lambda: self._apply_gui_background() or False)
         self.connect('close-request', self._on_close_request)
 
     def _load_user_css(self) -> None:
