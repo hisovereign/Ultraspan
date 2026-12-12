@@ -2053,7 +2053,6 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         lower = path.lower()
 
         # Animated GIF via GdkPixbuf (no GStreamer required).
-        # Animated GIF via GdkPixbuf (no GStreamer required).
         if lower.endswith('.gif'):
             if hasattr(self, '_gui_bg_volume_row'):
                 self._gui_bg_volume_row.set_sensitive(False)
@@ -2070,20 +2069,6 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
             threading.Thread(target=_load_gif_worker, daemon=True).start()
             return
 
-            if anim.is_static_image():
-                pixbuf = anim.get_static_image()
-                if pixbuf is not None:
-                    self._bg_picture.set_paintable(
-                        GTK['Gdk'].Texture.new_for_pixbuf(pixbuf))
-                return
-
-            self._gif_anim = anim
-            self._gif_iter = anim.get_iter(None)
-            self._gif_tick()
-            return
-
-        # Video via Gtk.MediaFile (needs GStreamer).
-        # Video via Gtk.MediaFile (needs GStreamer).
         # Video via Gtk.MediaFile (needs GStreamer).
         if lower.endswith(('.mp4', '.webm', '.mkv', '.mov', '.avi')):
             if hasattr(self, '_gui_bg_volume_row'):
