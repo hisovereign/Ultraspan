@@ -4,7 +4,7 @@ set -u
 # ============================================
 # Ultraspan - Ultimate Multi-Monitor Wallpaper Utility
 # ============================================
-# Version 6.1.1
+# Version 6.2.0
 # ============================================
 
 # ----------------------------------------------------------------------
@@ -855,12 +855,65 @@ set_per_monitor_wallpaper() {
     return 0
 }
 
+_ensure_video_format() {
+    local input_file="$1"
+    
+    # If it's not a webp, just return the original file
+    if [[ "${input_file,,}" != *.webp ]]; then
+        echo "$input_file"
+        return 0
+    fi
+
+    local abs_input
+    abs_input="$(readlink -f "$input_file")"
+    local mtime
+    mtime="$(get_file_mtime "$abs_input")"
+    local cache_key
+    cache_key="$(echo -n "webp2mp4_v2|${abs_input}|${mtime}" | md5sum | cut -d' ' -f1)"
+    local cache_file="${CACHE_DIR}/${cache_key}.mp4"
+
+    if [[ -f "$cache_file" ]]; then
+        echo "$cache_file"
+        return 0
+    fi
+
+    mkdir -p "$CACHE_DIR"
+    log "INFO" "Converting WebP to MP4 for video daemon: $input_file"
+    
+    # Attempt 1: Direct ffmpeg (fast, works if the WebP metadata is clean)
+    if ffmpeg -y -loglevel error -i "$abs_input" -c:v libx264 -pix_fmt yuv420p -crf 12 "$cache_file" 2>/dev/null; then
+        echo "$cache_file"
+        return 0
+    fi
+
+    # Attempt 2: If ffmpeg fails (due to bad EXIF data), use ImageMagick to strip metadata and convert to GIF
+    log "WARN" "Direct ffmpeg WebP decode failed (bad metadata). Trying ImageMagick cleanup..."
+    local temp_gif="${CACHE_DIR}/${cache_key}_temp.gif"
+    
+    if $IM_CMD "$abs_input" -coalesce -strip "$temp_gif" 2>/dev/null; then
+        # Now convert the clean GIF to MP4
+        if ffmpeg -y -loglevel error -i "$temp_gif" -c:v libx264 -pix_fmt yuv420p -crf 12 "$cache_file" 2>/dev/null; then
+            rm -f "$temp_gif"
+            echo "$cache_file"
+            return 0
+        fi
+    fi
+
+    # Cleanup on failure
+    rm -f "$temp_gif"
+    rm -f "$cache_file"
+    log "ERROR" "Failed to convert WebP to MP4."
+    return 1
+}
+
 # ----------------------------------------------------------------------
 # Video wallpaper (lightning-bug)
 # ----------------------------------------------------------------------
 set_video_wallpaper() {
     local video_file="$1"
     assert_file_exists "$video_file" || return 1
+
+    video_file="$(_ensure_video_format "$video_file")" || return 1
 
     stop_video_wallpaper
     _ensure_fullscreen_monitor
@@ -889,9 +942,12 @@ set_video_per_monitor_wallpaper() {
     local daemon="${CONFIG[video_daemon]}"
     assert_file_exists "$daemon" || { log "ERROR" "Video daemon not found: $daemon"; return 1; }
 
-    local f
+    local f converted
+    local -a converted_videos=()
     for f in "$@"; do
         assert_file_exists "$f" || return 1
+        converted="$(_ensure_video_format "$f")" || return 1
+        converted_videos+=("$converted")
     done
 
     stop_video_wallpaper
@@ -899,7 +955,7 @@ set_video_per_monitor_wallpaper() {
 
     log "INFO" "Starting video daemon in per-monitor mode with $# video(s)"
     local pid
-    pid="$(_launch_daemon_hardened "$daemon" --per-monitor "$@")"
+    pid="$(_launch_daemon_hardened "$daemon" --per-monitor "${converted_videos[@]}")"
     if [[ -z "$pid" ]]; then
         log "ERROR" "Failed to start video daemon (per-monitor). Check journalctl."
         return 1
@@ -912,6 +968,7 @@ set_video_per_monitor_wallpaper() {
 set_video_span_wallpaper() {
     local video_file="$1"
     assert_file_exists "$video_file" || return 1
+    video_file="$(_ensure_video_format "$video_file")" || return 1
     get_monitor_info || return 1
     get_total_span || return 1
 
@@ -1039,7 +1096,9 @@ set_video_on_wallpaper() {
             return 1
         fi
         assert_file_exists "$path" || return 1
-        on_args+=("${idx}:${path}")
+        local converted_path
+        converted_path="$(_ensure_video_format "$path")" || return 1
+        on_args+=("${idx}:${converted_path}")
     done
 
     stop_video_wallpaper
@@ -1284,8 +1343,10 @@ set_mixed_media_wallpaper() {
             return 1
         fi
         if _is_video_media "$e"; then
+            local converted_e
+            converted_e="$(_ensure_video_format "$e")" || return 1
             video_indices+=("$i")
-            video_paths+=("$e")
+            video_paths+=("$converted_e")
         fi
     done
 
