@@ -2,7 +2,7 @@
 # ============================================
 # Ultraspan GTK GUI
 # ============================================
-# Version 1.6.4
+# Version 1.6.5
 # ============================================
 
 from __future__ import annotations
@@ -42,8 +42,8 @@ THUMBNAIL_CACHE = os.path.expanduser('~/.cache/ultraspan/thumbnails')
 DAEMON_PID_FILE = os.path.join('/run/user', str(os.getuid()), 'ultraspan', 'daemon.pid')
 VIDEO_PID_FILE = os.path.join(CONFIG_DIR, 'video.pid')
 
-IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.webp')
-VIDEO_EXTENSIONS = ('.mp4', '.mkv', '.avi', '.mov', '.webm', '.gif')
+IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png')
+VIDEO_EXTENSIONS = ('.mp4', '.mkv', '.avi', '.mov', '.webm', '.gif', '.webp')
 ALL_EXTENSIONS = IMAGE_EXTENSIONS + VIDEO_EXTENSIONS
 THUMB_W, THUMB_H = 128, 72
 
@@ -210,6 +210,21 @@ def get_thumbnail_path(media_path: str, size: int = 120) -> str:
 
 def generate_video_thumbnail(video_path: str, thumb_path: str,
                              w: int = THUMB_W, h: int = THUMB_H) -> bool:
+    # For WebP files, use ImageMagick to bypass ffmpeg's strict EXIF parsing
+    if video_path.lower().endswith('.webp'):
+        im_cmd = 'magick' if shutil.which('magick') else 'convert'
+        try:
+            result = subprocess.run(
+                [im_cmd, f"{video_path}[0]", '-resize', f'{w}x{h}^', 
+                 '-gravity', 'center', '-extent', f'{w}x{h}', thumb_path],
+                capture_output=True, timeout=15, check=False
+            )
+            if result.returncode == 0 and os.path.exists(thumb_path):
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        # If ImageMagick fails, fall through to ffmpeg as a last resort
+
     vf = (f'scale={w}:{h}:force_original_aspect_ratio=increase,'
           f'crop={w}:{h}')
     # Try 1s in, then fall back to 0s for very short clips / GIFs.
@@ -217,7 +232,6 @@ def generate_video_thumbnail(video_path: str, thumb_path: str,
         try:
             result = subprocess.run(
                 ['ffmpeg', '-y', '-loglevel', 'error',
-                 '-threads', '1',  # <-- Add this to prevent CPU starvation
                  '-ss', ss, '-i', video_path,
                  '-vframes', '1', '-vf', vf, thumb_path],
                 capture_output=True, timeout=20, check=False
@@ -266,20 +280,23 @@ def build_media_pixbuf(gtk, path: str):
 
     # 2. Generate fresh.
     if pixbuf is None:
-        is_gif = path.lower().endswith('.gif')
+        is_animated = path.lower().endswith('.gif')
 
-        if is_gif:
-            # GdkPixbuf loads the first frame of a GIF natively — no ffmpeg needed.
+        if is_animated:
+            # Use PixbufAnimation to fetch ONLY the first frame — avoids
+            # GDK_PIXBUF_ERROR_INCOMPLETE_ANIMATION on GIFs with tricky
+            # trailing frames or unusual disposal methods.
             try:
-                raw = gtk['GdkPixbuf'].Pixbuf.new_from_file_at_scale(
-                    path, THUMB_W * 2, THUMB_H * 2, True
-                )
+                anim = gtk['GdkPixbuf'].PixbufAnimation.new_from_file(path)
+                raw = anim.get_static_image()
+                if raw is None:
+                    raise ValueError("GIF has no decodable first frame")
                 pixbuf = _cover_crop_pixbuf(gtk, raw, THUMB_W, THUMB_H)
                 try:
                     pixbuf.savev(thumb_path, 'png', [], [])
                 except (gtk['GLib'].Error, OSError):
                     pass
-            except (gtk['GLib'].Error, OSError) as e:
+            except (gtk['GLib'].Error, OSError, ValueError) as e:
                 print(f"[thumb] gif decode failed: {path}: {e}", file=sys.stderr)
                 pixbuf = None
         elif is_video_path(path):
@@ -1485,8 +1502,14 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         overlay.set_child(picture)
         overlay.add_overlay(badge)
 
-        if child.is_video:
-            badge_text = "GIF" if path.lower().endswith('.gif') else "VIDEO"
+        is_animated = path.lower().endswith(('.gif', '.webp'))
+        if child.is_video or is_animated:
+            if path.lower().endswith('.webp'):
+                badge_text = "WEBP"
+            elif path.lower().endswith('.gif'):
+                badge_text = "GIF"
+            else:
+                badge_text = "VIDEO"
             vid_tag = gtk['Gtk'].Label.new(badge_text)
             vid_tag.set_halign(gtk['Gtk'].Align.END)
             vid_tag.set_valign(gtk['Gtk'].Align.START)
@@ -2052,14 +2075,18 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
 
         lower = path.lower()
 
-        # Animated GIF via GdkPixbuf (no GStreamer required).
+        # Animated GIF/WebP via GdkPixbuf (no GStreamer required).
         if lower.endswith('.gif'):
+            if hasattr(self, '_gui_bg_volume_row'):
+                self._gui_bg_volume_row.set_sensitive(False)
+
+        # Animated GIF/WebP via GdkPixbuf
+        if lower.endswith(('.gif', '.webp')):
             if hasattr(self, '_gui_bg_volume_row'):
                 self._gui_bg_volume_row.set_sensitive(False)
 
             def _load_gif_worker():
                 try:
-                    # Load the GIF in a background thread
                     anim = GTK['GdkPixbuf'].PixbufAnimation.new_from_file(path)
                     GTK['GLib'].idle_add(self._on_gif_loaded, path, anim)
                 except GTK['GLib'].Error as e:
@@ -2116,9 +2143,26 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
                     self._set_background_media(gif_path)
                     return
 
-        # Static image.
+        # Static image (and WebP — we extract the first frame via ffmpeg)
         if hasattr(self, '_gui_bg_volume_row'):
             self._gui_bg_volume_row.set_sensitive(False)
+
+        if lower.endswith('.webp'):
+            # Use ffmpeg to grab the first frame — GdkPixbuf animated WebP
+            # support on Ubuntu 24.04 / Mint 22 is unreliable.
+            try:
+                frame_path = os.path.join(THUMBNAIL_CACHE, "bg_webp_frame.png")
+                subprocess.run(
+                    ['ffmpeg', '-y', '-loglevel', 'error', '-i', path,
+                     '-vframes', '1', frame_path],
+                    capture_output=True, timeout=10, check=False
+                )
+                if os.path.exists(frame_path):
+                    self._bg_picture.set_filename(frame_path)
+                    return
+            except Exception as e:
+                print(f"[bg] webp frame extraction failed: {e}", file=sys.stderr)
+
         try:
             self._bg_picture.set_filename(path)
         except Exception as e:
