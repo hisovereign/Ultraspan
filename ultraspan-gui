@@ -2076,7 +2076,7 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         lower = path.lower()
 
         # Animated GIF/WebP via GdkPixbuf (no GStreamer required).
-        if lower.endswith('.gif'):
+        if lower.endswith('.gif'): # noqa: SIM102 — nested if is intentional; outer block contains full GIF loading logic
             if hasattr(self, '_gui_bg_volume_row'):
                 self._gui_bg_volume_row.set_sensitive(False)
 
