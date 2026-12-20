@@ -2,18 +2,18 @@
 # ============================================
 # Ultraspan GTK GUI
 # ============================================
-# Version 1.6.5
+# Version 1.6.6
 # ============================================
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
 import shutil
 import subprocess
 import sys
 import threading
-import fcntl
 
 import gi
 
@@ -190,7 +190,7 @@ def media_has_audio(path: str) -> bool:
             ['ffprobe', '-v', 'error', '-select_streams', 'a:0',
              '-show_entries', 'stream=codec_type',
              '-of', 'default=noprint_wrappers=1:nokey=1', path],
-            capture_output=True, text=True, timeout=5, check=False
+            check=False,capture_output=True, text=True, timeout=5, check=False
         )
         has = 'audio' in result.stdout.lower()
     except (OSError, subprocess.TimeoutExpired):
@@ -218,7 +218,7 @@ def generate_video_thumbnail(video_path: str, thumb_path: str,
             result = subprocess.run(
                 [im_cmd, f"{video_path}[0]", '-resize', f'{w}x{h}^', 
                  '-gravity', 'center', '-extent', f'{w}x{h}', thumb_path],
-                capture_output=True, timeout=15, check=False
+                check=False,capture_output=True, timeout=15, check=False
             )
             if result.returncode == 0 and os.path.exists(thumb_path):
                 return True
@@ -235,7 +235,7 @@ def generate_video_thumbnail(video_path: str, thumb_path: str,
                 ['ffmpeg', '-y', '-loglevel', 'error',
                  '-ss', ss, '-i', video_path,
                  '-vframes', '1', '-vf', vf, thumb_path],
-                capture_output=True, timeout=20, check=False
+                check=False,capture_output=True, timeout=20, check=False
             )
             if result.returncode == 0 and os.path.exists(thumb_path):
                 return True
@@ -502,9 +502,7 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
             return False
 
         def _try():
-            if _walk(self.wallpapers_page):
-                return False       # found — done
-            return True            # not yet — retry
+            return not _walk(self.wallpapers_page)
 
         # The clamp may not exist until the page is realized; retry for 2s
         GTK['GLib'].timeout_add(100, _try)
@@ -2939,7 +2937,7 @@ def _popup_activate(app) -> None:
     try:
         result = subprocess.run(
             ['xdotool', 'getmouselocation', '--shell'],
-            capture_output=True, text=True, timeout=2
+            check=False,capture_output=True, text=True, timeout=2
         )
         x = y = 100
         for line in result.stdout.splitlines():
