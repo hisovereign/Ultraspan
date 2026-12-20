@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import fcntl
 
 import gi
 
@@ -389,6 +390,8 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         # Wait 50ms after the window is drawn before loading the heavy background
         GTK['GLib'].timeout_add(50, lambda: self._apply_gui_background() or False)
         self.connect('close-request', self._on_close_request)
+        self._presented = False
+        self._maybe_present_when_ready()
 
     def _load_user_css(self) -> None:
         user_css = os.path.expanduser('~/.config/ultraspan/gtk.css')
@@ -446,6 +449,9 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
             padding: 2px 6px;
             border-radius: 9999px;
         }
+
+        preferencespage.wallpapers-page clamp { max-width: 100%; }
+
         .video-badge {
             background-color: rgba(0, 0, 0, 0.7);
             color: white;
@@ -481,6 +487,27 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
             self._background_provider,
             gtk['Gtk'].STYLE_PROVIDER_PRIORITY_USER
         )
+
+    def _unclamp_wallpapers_page(self) -> None:
+        """Walk the page's widget tree and remove the AdwClamp max width."""
+        def _walk(widget):
+            if isinstance(widget, GTK['Adw'].Clamp):
+                widget.set_maximum_size(99999)
+                return True
+            child = widget.get_first_child()
+            while child is not None:
+                if _walk(child):
+                    return True
+                child = child.get_next_sibling()
+            return False
+
+        def _try():
+            if _walk(self.wallpapers_page):
+                return False       # found — done
+            return True            # not yet — retry
+
+        # The clamp may not exist until the page is realized; retry for 2s
+        GTK['GLib'].timeout_add(100, _try)
 
     # ------------------------------------------------------------------
     # Window skeleton
@@ -657,6 +684,41 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         self._build_rotation_page(gtk)
         self._build_status_page(gtk)
         self._on_wallpaper_mode_toggled(self.mode_wallpaper_btn)
+        self._unclamp_wallpapers_page()
+
+    def _unclamp_all(self, widget) -> None:
+        """Walk tree, expand any Adw.Clamp OR Adw.ClampScrollable max-size."""
+        try:
+            if isinstance(widget, GTK['Adw'].Clamp):
+                widget.set_maximum_size(99999)
+        except Exception:
+            pass
+        try:
+            if isinstance(widget, GTK['Adw'].ClampScrollable):
+                widget.set_maximum_size(99999)
+        except Exception:
+            pass
+        child = widget.get_first_child()
+        while child is not None:
+            self._unclamp_all(child)
+            child = child.get_next_sibling()
+
+    def _build_pages(self) -> None:
+        gtk = GTK
+        self._build_wallpapers_page(gtk)
+        self._build_general_page(gtk)
+        self._build_rotation_page(gtk)
+        self._build_status_page(gtk)
+        self._on_wallpaper_mode_toggled(self.mode_wallpaper_btn)
+
+        # Unclamp the wallpapers page after it realizes — ClampScrollable
+        # is created lazily by Adw.PreferencesPage, so retry until we see it.
+        _retry_count = [0]
+        def _unclamp_retry():
+            self._unclamp_all(self)
+            _retry_count[0] += 1
+            return _retry_count[0] < 10
+        GTK['GLib'].timeout_add(200, _unclamp_retry)
 
     # ------------------------------------------------------------------
     # Wallpapers page
@@ -665,6 +727,8 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         page = gtk['Adw'].PreferencesPage.new()
         page.set_title("Wallpapers")
         page.set_icon_name("preferences-desktop-wallpaper-symbolic")
+        page.add_css_class("wallpapers-page")
+        self.wallpapers_page = page
         self._add_page(page)
         self._build_folder_group(gtk, page)
         self._build_images_group(gtk, page)
@@ -704,6 +768,7 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         scrolled = gtk['Gtk'].ScrolledWindow.new()
         scrolled.set_min_content_height(400)
         scrolled.set_policy(gtk['Gtk'].PolicyType.NEVER, gtk['Gtk'].PolicyType.AUTOMATIC)
+        scrolled.set_vexpand(True)
         
         # Wrap the scrolled window and search bar together in the group
         content_box = gtk['Gtk'].Box.new(gtk['Gtk'].Orientation.VERTICAL, 0)
@@ -728,7 +793,6 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         self.wallpaper_flowbox.set_selection_mode(gtk['Gtk'].SelectionMode.NONE)
         self.wallpaper_flowbox.set_valign(gtk['Gtk'].Align.START)
         self.wallpaper_flowbox.set_halign(gtk['Gtk'].Align.FILL)
-        self.wallpaper_flowbox.set_max_children_per_line(4)
         self.wallpaper_flowbox.set_min_children_per_line(2)
         self.wallpaper_flowbox.set_row_spacing(0)
         self.wallpaper_flowbox.set_column_spacing(0)
@@ -2407,6 +2471,47 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
             ''.join(parts).encode() if parts else b''
             )
 
+    def _is_paintable_ready(self) -> bool:
+        """Check if the background paintable has rendered its first frame."""
+        if not hasattr(self, '_bg_picture'):
+            return True
+        paintable = self._bg_picture.get_paintable()
+        if paintable is None:
+            return False
+        try:
+            return paintable.get_intrinsic_width() > 0
+        except Exception:
+            return True
+
+    def _maybe_present_when_ready(self) -> None:
+        """Present the window once the skin has loaded (or after a timeout)."""
+        if not self.config.get_bool('gui_skin_enabled'):
+            self._do_present()
+            return
+
+        if self._is_paintable_ready():
+            self._do_present()
+            return
+
+        # Poll every 50ms until paintable ready, timeout fallback at 1s
+        def _check():
+            if self._presented:
+                return False
+            if self._is_paintable_ready():
+                self._do_present()
+                return False
+            return True
+
+        GTK['GLib'].timeout_add(50, _check)
+        GTK['GLib'].timeout_add(1000, lambda: self._do_present() or False)
+
+    def _do_present(self) -> bool:
+        if self._presented:
+            return False
+        self._presented = True
+        self.present()
+        return False
+
     # ------------------------------------------------------------------
     # Utilities
     # ------------------------------------------------------------------
@@ -2656,7 +2761,10 @@ class UltraspanApp:
     def do_activate(self, app) -> None:
         if not self.window:
             self.window = UltraspanWindow(self)
-        self.window.present()
+            # Window presents itself once skin is ready (see
+            # _maybe_present_when_ready in UltraspanWindow)
+        else:
+            self.window.present()
         gtk = GTK
         gtk['GLib'].idle_add(self.window._populate_wallpaper_list_async)
         gtk['GLib'].idle_add(self.window._check_script_available)
@@ -2665,10 +2773,292 @@ class UltraspanApp:
         return self.app.run(args)
 
 
+# ---- Popup menu (right-click on video window) ----
+# All of these are MODULE-LEVEL (4 spaces left of the class methods).
+
+def _load_popup_css() -> None:
+    provider = Gtk.CssProvider.new()
+    provider.load_from_data(b"""
+        window.ultraspan-window { background: transparent; }
+        .video-menu {
+            padding: 4px 0;
+        }
+        .menu-row {
+            border-radius: 0;
+            padding: 0;
+            min-height: 32px;
+        }
+        .menu-row:hover { background: @theme_selected_bg_color; }
+        .menu-row label { font-size: 10pt; }
+        separator {
+            margin: 4px 0;
+            background: @borders;
+        }
+    """)
+    Gtk.StyleContext.add_provider_for_display(
+        Gdk.Display.get_default(),
+        provider,
+        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+    )
+
+
+def _spawn_main_gui() -> None:
+    # Spawn via systemd-run so it lands in a NEW cgroup. Without this,
+    # the main GUI gets killed by the popup's own systemd unit cleanup
+    # (KillMode=control-group kills all processes in the cgroup when the
+    # popup's main process exits — which happens ~50ms after app.quit()).
+    subprocess.Popen([
+        "systemd-run", "--user", "--no-block", "--quiet",
+        "ultraspan-gui",
+    ])
+
+
+def _send_toggle_signal() -> None:
+    import signal
+    pid_file = os.path.join(CONFIG_DIR, 'video.pid')
+    if os.path.exists(pid_file):
+        try:
+            with open(pid_file) as f:
+                pid = int(f.read().strip())
+            os.kill(pid, signal.SIGRTMIN)
+        except (ValueError, ProcessLookupError, PermissionError, OSError):
+            pass
+
+
+def _set_opacity_on_video_windows(percent: int) -> None:
+    wid_file = os.path.join(
+        '/run/user', str(os.getuid()), 'ultraspan', 'video-windows'
+    )
+    if not os.path.isfile(wid_file):
+        return
+
+    hexval = "0xffffffff" if percent >= 100 else \
+             f"0x{int(percent * 4294967295 / 100):08x}"
+
+    try:
+        with open(wid_file) as f:
+            wids = [line.split(':')[0].strip()
+                    for line in f if line.strip()]
+    except OSError:
+        return
+
+    for wid in wids:
+        try:
+            subprocess.run([
+                'xprop', '-id', wid,
+                '-f', '_NET_WM_WINDOW_OPACITY', '32c',
+                '-set', '_NET_WM_WINDOW_OPACITY', hexval
+            ], timeout=2, check=False)
+        except (subprocess.TimeoutExpired, FileNotFoundError):
+            pass
+
+
+def _popup_run_action(action: str, app) -> None:
+    app.quit()
+
+    if action == "toggle-play":
+        _send_toggle_signal()
+    elif action == "stop-video":
+        subprocess.Popen(["ultraspan", "stop-video"])
+    elif action.startswith("opacity-"):
+        percent = int(action.split("-")[1])
+        _set_opacity_on_video_windows(percent)
+    elif action == "change-video":
+        # Placeholder: opens main GUI. A proper file-picker flow is TBD.
+        _spawn_main_gui()
+    elif action == "settings":
+        _spawn_main_gui()
+
+
+def _make_menu_row(action: str, icon: str, app) -> Gtk.Button:
+    label_map = {
+        "toggle-play": "Play / Pause",
+        "stop-video":  "Stop Video",
+        "opacity-100": "Opacity: 100%",
+        "opacity-75":  "Opacity: 75%",
+        "opacity-50":  "Opacity: 50%",
+        "opacity-25":  "Opacity: 25%",
+        "opacity-0":   "Opacity: 0%",
+        "change-video": "Change Video…",
+        "settings":    "Settings",
+    }
+
+    row = Gtk.Button.new()
+    row.add_css_class("flat")
+    row.add_css_class("menu-row")
+
+    content = Gtk.Box.new(Gtk.Orientation.HORIZONTAL, 8)
+    content.set_margin_top(6)
+    content.set_margin_bottom(6)
+    content.set_margin_start(12)
+    content.set_margin_end(12)
+
+    if icon:
+        img = Gtk.Image.new_from_icon_name(icon)
+        img.set_pixel_size(16)
+        content.append(img)
+    else:
+        spacer = Gtk.Box.new(Gtk.Orientation.HORIZONTAL, 0)
+        spacer.set_size_request(16, -1)
+        content.append(spacer)
+
+    lbl = Gtk.Label.new(label_map.get(action, action))
+    lbl.set_xalign(0)
+    lbl.set_hexpand(True)
+    content.append(lbl)
+
+    row.set_child(content)
+    row.connect('clicked', lambda b: _popup_run_action(action, app))
+    return row
+
+
+def _popup_activate(app) -> None:
+    # Single-instance guard via flock. If another popup holds the lock,
+    # exit immediately. Kernel releases the lock if this process dies,
+    # so no cleanup is needed.
+    lock_path = os.path.join(
+        '/run/user', str(os.getuid()), 'ultraspan', 'popup.lock'
+    )
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    try:
+        lock_file = open(lock_path, 'w')
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        # Another popup is already showing
+        app.quit()
+        return
+
+    # Keep the file object alive for the lifetime of the app — the lock
+    # is held until the process exits.
+    app._popup_lock_file = lock_file
+    _load_popup_css()
+
+    # Get pointer position via xdotool — GDK4's X11DeviceXI2 has no
+    # get_surface() method (AttributeError), and seat.get_pointer()
+    # is deprecated anyway. xdotool queries the X server directly.
+    try:
+        result = subprocess.run(
+            ['xdotool', 'getmouselocation', '--shell'],
+            capture_output=True, text=True, timeout=2
+        )
+        x = y = 100
+        for line in result.stdout.splitlines():
+            if line.startswith('X='):
+                x = int(line.split('=', 1)[1])
+            elif line.startswith('Y='):
+                y = int(line.split('=', 1)[1])
+        print(f"[popup] pointer x={x} y={y}", file=sys.stderr)
+    except (subprocess.TimeoutExpired, FileNotFoundError, ValueError):
+        x, y = 100, 100
+
+    win = Gtk.ApplicationWindow.new(app)
+    win.set_decorated(False)
+    win.set_resizable(False)
+    win.set_default_size(220, -1)
+
+
+    box = Gtk.Box.new(Gtk.Orientation.VERTICAL, 0)
+    box.add_css_class("video-menu")
+
+    items = [
+        ("toggle-play",  "media-playback-start-symbolic"),
+        ("stop-video",   "media-playback-stop-symbolic"),
+        None,
+        ("opacity-100",  None),
+        ("opacity-75",   None),
+        ("opacity-50",   None),
+        ("opacity-25",   None),
+        ("opacity-0",    None),
+        None,
+        ("change-video", "folder-open-symbolic"),
+        ("settings",     "preferences-system-symbolic"),
+    ]
+
+    for item in items:
+        if item is None:
+            box.append(Gtk.Separator.new(Gtk.Orientation.HORIZONTAL))
+            continue
+        action, icon = item
+        box.append(_make_menu_row(action, icon, app))
+
+    win.set_child(box)
+    # Hide while we move via xdotool — otherwise the user sees center→cursor jump.
+    win.set_opacity(0)
+    win.present()
+
+    # Move the popup after it maps via xdotool as a WM workaround
+    import threading
+    def _move_popup():
+        import time
+        pid = str(os.getpid())
+        # Retry every 30ms until xdotool finds the window (usually <100ms).
+        # Avoids the fixed 250ms sleep — moves as soon as the WM has mapped.
+        for _ in range(15):
+            try:
+                res = subprocess.run(
+                    ['xdotool', 'search', '--pid', pid],
+                    capture_output=True, text=True, timeout=2
+                )
+                wids = res.stdout.split()
+                if wids:
+                    for wid in wids:
+                        subprocess.run(
+                            ['xdotool', 'windowmove', wid, str(int(x)), str(int(y))],
+                            timeout=2
+                        )
+                    break
+            except Exception:
+                pass
+            time.sleep(0.03)
+        # Reveal after move (or after retries exhausted)
+        GTK['GLib'].idle_add(lambda: win.set_opacity(1) or False)
+    threading.Thread(target=_move_popup, daemon=True).start()
+
+    # Position at cursor. set_position after present() often gets
+    # overridden by the WM during initial map. The map signal fires
+    # at the moment the WM places the window, so setting position
+    # inside it wins the race.
+    def _on_map(w):
+        surf = w.get_surface()
+        if surf:
+            try:
+                surf.set_position(int(x), int(y))
+            except Exception:
+                pass
+        return False
+    win.connect('map', _on_map)
+
+    # Dismiss on focus loss. Guarded with _was_active so an early
+    # not-active notification (before the WM focuses the popup) doesn't
+    # immediately close it — that was the original 0.1s flash bug.
+    def _on_active(w, p):
+        if w.is_active():
+            w._was_active = True
+        elif getattr(w, '_was_active', False):
+            app.quit()
+    win.connect('notify::is-active', _on_active)
+
+    key_ctrl = Gtk.EventControllerKey.new()
+    def _on_key(c, keyval, keycode, state):
+        if keyval == Gdk.KEY_Escape:
+            app.quit()
+            return True
+        return False
+    key_ctrl.connect('key-pressed', _on_key)
+    win.add_controller(key_ctrl)
+
 def main() -> int:
+    if '--popup' in sys.argv:
+        return run_popup_mode()
     os.makedirs(CONFIG_DIR, exist_ok=True)
     app = UltraspanApp()
     return app.run(sys.argv)
+
+
+def run_popup_mode() -> int:
+    app = Adw.Application.new(APP_ID, Gio.ApplicationFlags.NON_UNIQUE)
+    app.connect('activate', _popup_activate)
+    return app.run([])
 
 
 if __name__ == '__main__':
