@@ -190,7 +190,7 @@ def media_has_audio(path: str) -> bool:
             ['ffprobe', '-v', 'error', '-select_streams', 'a:0',
              '-show_entries', 'stream=codec_type',
              '-of', 'default=noprint_wrappers=1:nokey=1', path],
-            check=False,capture_output=True, text=True, timeout=5, check=False
+            check=False, capture_output=True, text=True, timeout=5
         )
         has = 'audio' in result.stdout.lower()
     except (OSError, subprocess.TimeoutExpired):
@@ -218,7 +218,7 @@ def generate_video_thumbnail(video_path: str, thumb_path: str,
             result = subprocess.run(
                 [im_cmd, f"{video_path}[0]", '-resize', f'{w}x{h}^', 
                  '-gravity', 'center', '-extent', f'{w}x{h}', thumb_path],
-                check=False,capture_output=True, timeout=15, check=False
+                check=False, capture_output=True, timeout=15
             )
             if result.returncode == 0 and os.path.exists(thumb_path):
                 return True
@@ -235,7 +235,7 @@ def generate_video_thumbnail(video_path: str, thumb_path: str,
                 ['ffmpeg', '-y', '-loglevel', 'error',
                  '-ss', ss, '-i', video_path,
                  '-vframes', '1', '-vf', vf, thumb_path],
-                check=False,capture_output=True, timeout=20, check=False
+                check=False, capture_output=True, timeout=20
             )
             if result.returncode == 0 and os.path.exists(thumb_path):
                 return True
@@ -2919,7 +2919,7 @@ def _popup_activate(app) -> None:
     )
     os.makedirs(os.path.dirname(lock_path), exist_ok=True)
     try:
-        lock_file = open(lock_path, 'w')
+        lock_file = open(lock_path, 'w')  # noqa: SIM115 — flock needs live fd until process exits
         fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         # Another popup is already showing
@@ -2995,16 +2995,15 @@ def _popup_activate(app) -> None:
             try:
                 res = subprocess.run(
                     ['xdotool', 'search', '--pid', pid],
-                    capture_output=True, text=True, timeout=2
+                    check=False, capture_output=True, text=True, timeout=2
                 )
                 wids = res.stdout.split()
                 if wids:
                     for wid in wids:
                         subprocess.run(
                             ['xdotool', 'windowmove', wid, str(int(x)), str(int(y))],
-                            timeout=2
+                            check=False, timeout=2
                         )
-                    break
             except Exception:
                 pass
             time.sleep(0.03)
