@@ -643,10 +643,19 @@ fn run_daemon(
     let pid_file = format!("{}/video-daemon.pid", pid_dir);
     fs::write(&pid_file, pid.to_string())?;
 
+    // Write the video window IDs so the GUI popup can set opacity on them
+    // without needing xdotool or a WM query.
+    let wid_file = format!("{}/video-windows", pid_dir);
+    let wid_list: Vec<String> = videos.iter()
+        .map(|v| format!("{}:{}", v.wid, v.target.0))
+        .collect();
+    fs::write(&wid_file, wid_list.join("\n"))?;
+
     // ---- Signal handling via channel ----
     let (sig_tx, sig_rx) = mpsc::channel::<i32>();
     let sig_tx_dbus = sig_tx.clone();   // <-- clone before the OS signal thread consumes it
-    let mut signals = Signals::new([SIGINT, SIGUSR1, SIGUSR2, SIGTERM])?;
+    let sig_rtmin = libc::SIGRTMIN();
+    let mut signals = Signals::new([SIGINT, sig_rtmin, SIGUSR1, SIGUSR2, SIGTERM])?;
     thread::spawn(move || {
         for sig in signals.forever() {
             if sig_tx.send(sig).is_err() {
@@ -683,6 +692,16 @@ fn run_daemon(
                 pause_count = (pause_count - 1).max(0);
                 eprintln!("resume requested (count={})", pause_count);
             }
+            Ok(sig) if sig == sig_rtmin => {
+                // Toggle: if paused for any reason, resume; otherwise pause.
+                if pause_count > 0 {
+                    pause_count = 0;
+                    eprintln!("toggle → resume");
+                } else {
+                    pause_count = 1;
+                    eprintln!("toggle → pause");
+                }
+            }
             Ok(SIGINT) | Ok(SIGTERM) => {
                 eprintln!("stop requested (SIGINT/SIGTERM)");
                 break;
@@ -709,6 +728,7 @@ fn run_daemon(
         }
     }
     let _ = fs::remove_file(pid_file);
+    let _ = fs::remove_file(&wid_file);
     Ok(())
 }
 
@@ -1039,6 +1059,18 @@ fn spawn_click_watcher(window_ids: Vec<u32>) -> Result<(), Box<dyn std::error::E
             match conn.wait_for_event() {
                 Ok(x11rb::protocol::Event::ButtonPress(ev)) => {
                     let wid = ev.event;
+
+                    // Right-click (button 3) → spawn the popup menu
+                    if ev.detail == 3 {
+                        std::thread::spawn(|| {
+                            let _ = std::process::Command::new("systemd-run")
+                                .args(&["--user", "--no-block", "--quiet",
+                                        "ultraspan-gui", "--popup"])
+                                .spawn();
+                        });
+                    }
+
+                    // Re-lower on any click (existing behavior)
                     let _ = conn.configure_window(
                         wid,
                         &ConfigureWindowAux::new().stack_mode(StackMode::BELOW),
