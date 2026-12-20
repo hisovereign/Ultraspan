@@ -2,7 +2,7 @@
 # ============================================
 # Ultraspan GTK GUI
 # ============================================
-# Version 1.6.6
+# Version 1.6.7
 # ============================================
 
 from __future__ import annotations
@@ -390,6 +390,7 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         # Wait 50ms after the window is drawn before loading the heavy background
         GTK['GLib'].timeout_add(50, lambda: self._apply_gui_background() or False)
         self.connect('close-request', self._on_close_request)
+        self.connect('notify::default-width', self._diag_grid)
         self._presented = False
         self._maybe_present_when_ready()
 
@@ -449,8 +450,6 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
             padding: 2px 6px;
             border-radius: 9999px;
         }
-
-        preferencespage.wallpapers-page clamp { max-width: 100%; }
 
         .video-badge {
             background-color: rgba(0, 0, 0, 0.7);
@@ -684,6 +683,28 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         self._on_wallpaper_mode_toggled(self.mode_wallpaper_btn)
         self._unclamp_wallpapers_page()
 
+    def _diag_grid(self, *args):
+        w = self.get_width()
+        if w <= 0:
+            return
+        fb = self.wallpaper_flowbox
+        fb_w = fb.get_width()
+        first = fb.get_first_child()
+        cell_w = first.get_width() if first else 0
+        n = 0
+        c = fb.get_first_child()
+        while c is not None:
+            n += 1
+            c = c.get_next_sibling()
+        print(
+            f"[diag] window={w} flowbox={fb_w} cell={cell_w} "
+            f"homog={fb.get_homogeneous()} "
+            f"max_per_line={fb.get_max_children_per_line()} "
+            f"min_per_line={fb.get_min_children_per_line()} "
+            f"n_children={n}",
+            file=sys.stderr
+        )
+
     def _unclamp_all(self, widget) -> None:
         """Walk tree, expand any Adw.Clamp OR Adw.ClampScrollable max-size."""
         try:
@@ -788,12 +809,14 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         group.add(content_box)
 
         self.wallpaper_flowbox = gtk['Gtk'].FlowBox.new()
+        self.wallpaper_flowbox.set_homogeneous(False)
+        self.wallpaper_flowbox.set_max_children_per_line(30)
         self.wallpaper_flowbox.set_selection_mode(gtk['Gtk'].SelectionMode.NONE)
         self.wallpaper_flowbox.set_valign(gtk['Gtk'].Align.START)
         self.wallpaper_flowbox.set_halign(gtk['Gtk'].Align.FILL)
         self.wallpaper_flowbox.set_min_children_per_line(2)
-        self.wallpaper_flowbox.set_row_spacing(0)
-        self.wallpaper_flowbox.set_column_spacing(0)
+        self.wallpaper_flowbox.set_row_spacing(4)
+        self.wallpaper_flowbox.set_column_spacing(4)
         scrolled.set_child(self.wallpaper_flowbox)
 
         # --- Header Buttons Setup ---
@@ -1584,6 +1607,7 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
 
         vbox = gtk['Gtk'].Box.new(gtk['Gtk'].Orientation.VERTICAL, 0)
         vbox.set_spacing(0)
+        vbox.set_size_request(THUMB_W, -1)
         vbox.append(overlay)
         label = gtk['Gtk'].Label.new(os.path.basename(path))
         label.set_xalign(0.5)
