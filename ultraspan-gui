@@ -2834,6 +2834,89 @@ def _spawn_main_gui() -> None:
         "ultraspan-gui",
     ])
 
+def _get_video_mode() -> str:
+    mode_file = f"/run/user/{os.getuid()}/ultraspan/video-mode"
+    try:
+        with open(mode_file) as f:
+            return f.read().strip()
+    except OSError:
+        return "unknown"
+
+
+def _send_change_video(new_path: str, target_monitor: int | None = None) -> None:
+    import signal
+    base = f"/run/user/{os.getuid()}/ultraspan"
+    control = base + "/change-video"
+    target = base + "/change-video-target"
+    try:
+        os.makedirs(base, exist_ok=True)
+        tmp = control + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(new_path)
+        os.replace(tmp, control)
+        if target_monitor is None:
+            try:
+                os.remove(target)
+            except FileNotFoundError:
+                pass
+        else:
+            tmp_t = target + ".tmp"
+            with open(tmp_t, "w") as f:
+                f.write(str(target_monitor))
+            os.replace(tmp_t, target)
+    except OSError as e:
+        print(f"[change-video] write failed: {e}", file=sys.stderr)
+        return
+
+    pid_file = os.path.join(CONFIG_DIR, "video.pid")
+    try:
+        with open(pid_file) as pf:
+            pid = int(pf.read().strip())
+        os.kill(pid, signal.SIGRTMIN + 1)
+    except (OSError, ValueError) as e:
+        print(f"[change-video] signal failed: {e}", file=sys.stderr)
+
+
+def _open_change_video_dialog(app, target_monitor: int | None = None) -> None:
+    # Span mode: change-video is always all-monitors.
+    try:
+        if _get_video_mode() == "span":
+            target_monitor = None
+    except NameError:
+        target_monitor = None
+
+    for w in app.get_windows():
+        w.set_visible(False)
+    app._dialog_open = True
+
+    dialog = Gtk.FileDialog.new()
+    dialog.set_title("Change video")
+
+    filters = Gio.ListStore.new(Gtk.FileFilter)
+    f = Gtk.FileFilter.new()
+    f.set_name("Videos")
+    for mime in (
+        "video/mp4", "video/x-matroska", "video/webm",
+        "video/quicktime", "video/x-msvideo", "image/gif",
+    ):
+        f.add_mime_type(mime)
+    filters.append(f)
+    dialog.set_filters(filters)
+    dialog.set_default_filter(f)
+
+    def _cb(d, result):
+        app._dialog_open = False
+        try:
+            file = d.open_finish(result)
+        except GLib.Error:
+            app.quit()
+            return
+        if file:
+            _send_change_video(file.get_path(), target_monitor)
+        # Close the dialog window explicitly before quitting
+        d.close()  # or GTK's FileDialog might not have close() — try:
+        # for w in app.get_windows(): w.set_visible(False)
+        GTK['GLib'].timeout_add(100, lambda: app.quit() or False)
 
 def _send_toggle_signal() -> None:
     import signal
@@ -2847,10 +2930,8 @@ def _send_toggle_signal() -> None:
             pass
 
 
-def _set_opacity_on_video_windows(percent: int) -> None:
-    wid_file = os.path.join(
-        '/run/user', str(os.getuid()), 'ultraspan', 'video-windows'
-    )
+def _set_opacity_on_video_windows(percent: int, monitor_index: int | None = None) -> None:
+    wid_file = f"/run/user/{os.getuid()}/ultraspan/video-windows"
     if not os.path.isfile(wid_file):
         return
 
@@ -2859,23 +2940,36 @@ def _set_opacity_on_video_windows(percent: int) -> None:
 
     try:
         with open(wid_file) as f:
-            wids = [line.split(':')[0].strip()
-                    for line in f if line.strip()]
+            entries = [line.strip() for line in f if line.strip()]
     except OSError:
         return
 
-    for wid in wids:
+    for entry in entries:
+        try:
+            wid, mon_str = entry.split(":", 1)
+            mon = int(mon_str)
+        except ValueError:
+            continue
+        if monitor_index is not None and mon != monitor_index:
+            continue
         try:
             subprocess.run([
                 'xprop', '-id', wid,
                 '-f', '_NET_WM_WINDOW_OPACITY', '32c',
                 '-set', '_NET_WM_WINDOW_OPACITY', hexval
-            ], timeout=2, check=False)
+            ], check=False, timeout=2)
         except (subprocess.TimeoutExpired, FileNotFoundError):
             pass
 
 
 def _popup_run_action(action: str, app) -> None:
+    if action == "change-video":
+        target = None
+        if hasattr(app, '_popup_target') and app._popup_target:
+            target = app._popup_target[0]
+        _open_change_video_dialog(app, target)
+        return
+
     app.quit()
 
     if action == "toggle-play":
@@ -2885,9 +2979,6 @@ def _popup_run_action(action: str, app) -> None:
     elif action.startswith("opacity-"):
         percent = int(action.split("-")[1])
         _set_opacity_on_video_windows(percent)
-    elif action == "change-video":
-        # Placeholder: opens main GUI. A proper file-picker flow is TBD.
-        _spawn_main_gui()
     elif action == "settings":
         _spawn_main_gui()
 
@@ -2982,26 +3073,93 @@ def _popup_activate(app) -> None:
     box = Gtk.Box.new(Gtk.Orientation.VERTICAL, 0)
     box.add_css_class("video-menu")
 
-    items = [
-        ("toggle-play",  "media-playback-start-symbolic"),
-        ("stop-video",   "media-playback-stop-symbolic"),
-        None,
-        ("opacity-100",  None),
-        ("opacity-75",   None),
-        ("opacity-50",   None),
-        ("opacity-25",   None),
-        ("opacity-0",    None),
-        None,
-        ("change-video", "folder-open-symbolic"),
-        ("settings",     "preferences-system-symbolic"),
-    ]
+    # --- Monitor target state (shared by opacity and change-video) ---
+    # None = apply to all monitors, int = specific monitor index
+    _monitor_target = [None]
+    app._popup_target = _monitor_target
 
-    for item in items:
-        if item is None:
-            box.append(Gtk.Separator.new(Gtk.Orientation.HORIZONTAL))
-            continue
-        action, icon = item
-        box.append(_make_menu_row(action, icon, app))
+    # Read monitor indices from video-windows file
+    monitor_indices = []
+    try:
+        wid_file = f"/run/user/{os.getuid()}/ultraspan/video-windows"
+        with open(wid_file) as f:
+            for line in f:
+                if ':' in line:
+                    monitor_indices.append(int(line.strip().split(':', 1)[1]))
+    except (OSError, ValueError):
+        pass
+    monitor_indices = sorted(set(monitor_indices))
+
+    # --- Top actions ---
+    box.append(_make_menu_row("toggle-play", "media-playback-start-symbolic", app))
+    box.append(_make_menu_row("stop-video", "media-playback-stop-symbolic", app))
+    box.append(Gtk.Separator.new(Gtk.Orientation.HORIZONTAL))
+
+    # --- Target selector row (only when multiple monitors have video) ---
+    if len(monitor_indices) > 1:
+        target_row = Gtk.Box.new(Gtk.Orientation.HORIZONTAL, 2)
+        target_row.set_margin_start(12)
+        target_row.set_margin_end(12)
+        target_row.set_margin_top(6)
+        target_row.set_margin_bottom(6)
+
+        lbl = Gtk.Label.new("Target:")
+        lbl.set_margin_end(6)
+        target_row.append(lbl)
+
+        all_btn = Gtk.ToggleButton.new_with_label("All")
+        all_btn.set_active(True)
+        all_btn.connect(
+            'toggled',
+            lambda b: _monitor_target.__setitem__(0, None) if b.get_active() else None
+        )
+        target_row.append(all_btn)
+
+        for mi in monitor_indices:
+            btn = Gtk.ToggleButton.new_with_label(f"M{mi + 1}")
+            btn.set_group(all_btn)
+            btn.connect(
+                'toggled',
+                lambda b, idx=mi: _monitor_target.__setitem__(0, idx) if b.get_active() else None
+            )
+            target_row.append(btn)
+
+        box.append(target_row)
+        box.append(Gtk.Separator.new(Gtk.Orientation.HORIZONTAL))
+
+    # --- Opacity presets (target-aware) ---
+    for pct in (100, 75, 50, 25, 0):
+        row = Gtk.Button.new()
+        row.add_css_class("flat")
+        row.add_css_class("menu-row")
+
+        content = Gtk.Box.new(Gtk.Orientation.HORIZONTAL, 8)
+        content.set_margin_top(6)
+        content.set_margin_bottom(6)
+        content.set_margin_start(12)
+        content.set_margin_end(12)
+
+        lbl = Gtk.Label.new(f"Opacity: {pct}%")
+        lbl.set_xalign(0)
+        lbl.set_hexpand(True)
+        content.append(lbl)
+
+        row.set_child(content)
+
+        def _make_handler(p, target_ref):
+            def _cb(_btn):
+                _set_opacity_on_video_windows(p, target_ref[0])
+                app.quit()
+            return _cb
+
+        row.connect('clicked', _make_handler(pct, _monitor_target))
+        box.append(row)
+
+    box.append(Gtk.Separator.new(Gtk.Orientation.HORIZONTAL))
+
+    # --- Bottom actions ---
+    box.append(_make_menu_row("change-video", "folder-open-symbolic", app))
+    box.append(_make_menu_row("settings", "preferences-system-symbolic", app))
 
     win.set_child(box)
     # Hide while we move via xdotool — otherwise the user sees center→cursor jump.
@@ -3031,8 +3189,8 @@ def _popup_activate(app) -> None:
             except Exception:
                 pass
             time.sleep(0.03)
-        # Reveal after move (or after retries exhausted)
-        GTK['GLib'].idle_add(lambda: win.set_opacity(1) or False)
+        # Reveal after move + a short settle for GTK to finish CSD / layout
+        GTK['GLib'].timeout_add(80, lambda: win.set_opacity(1) or False)
     threading.Thread(target=_move_popup, daemon=True).start()
 
     # Position at cursor. set_position after present() often gets
@@ -3056,6 +3214,12 @@ def _popup_activate(app) -> None:
         if w.is_active():
             w._was_active = True
         elif getattr(w, '_was_active', False):
+            # Don't quit if the file dialog is currently open — the
+            # dialog itself takes focus, which fires is-active=False
+            # on the popup. Without this guard the app exits and the
+            # dialog dies with it.
+            if getattr(app, '_dialog_open', False):
+                return
             app.quit()
     win.connect('notify::is-active', _on_active)
 
