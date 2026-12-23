@@ -72,8 +72,16 @@ impl Default for Config {
 
 struct VideoWindow {
     wid:    u32,
+    monitor_index: usize,
     target: (u32, u32, u32, u32),
     mpv:    *mut mpv_handle,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum VideoMode {
+    Span,
+    PerMonitor,
+    On,
 }
 
 enum VideoSource {
@@ -123,7 +131,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Action::Run { source } => {
             let plan = build_plan(&source, &monitors, &span)?;
             validate_plan(&plan, &monitors)?;
-            run_daemon(&monitors, &plan, &cfg)
+            let mode = match &source {
+                VideoSource::Span { .. }      => VideoMode::Span,
+                VideoSource::PerMonitor { .. } => VideoMode::PerMonitor,
+                VideoSource::On(..)           => VideoMode::On,
+            };
+            run_daemon(&monitors, &plan, mode, &cfg)
         }
     }
 }
@@ -554,6 +567,7 @@ fn get_video_dimensions(f: &str) -> Result<(u32, u32), Box<dyn std::error::Error
 fn run_daemon(
     monitors: &[Monitor],
     plan: &[WindowPlan],
+    mode: VideoMode,
     cfg: &Config,
 ) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!(
@@ -568,6 +582,7 @@ fn run_daemon(
         cfg.screensaver_pause, cfg.suspend_pause, cfg.click_relower, cfg.log_file
     );
 
+    let span = Span::from(monitors);
     let (conn, screen_num) = x11rb::connect(None)?;
     let root = conn.setup().roots[screen_num].root;
 
@@ -608,10 +623,60 @@ fn run_daemon(
 
         videos.push(VideoWindow {
             wid: window,
+            monitor_index: p.monitor_index,
             target: (mon.x as u32, mon.y as u32, mon.w as u32, mon.h as u32),
             mpv,
         });
     }
+
+fn reload_video_in_place(
+    videos: &[VideoWindow],
+    monitors: &[Monitor],
+    span: &Span,
+    new_path: &str,
+    mode: VideoMode,
+    target_monitor: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !Path::new(new_path).exists() {
+        return Err(format!("new video not found: {}", new_path).into());
+    }
+
+    match mode {
+        VideoMode::Span => {
+            // Span: single file split across monitors. All windows must
+            // reload together with recomputed crops for new dimensions.
+            let (vw, vh) = get_video_dimensions(new_path)?;
+            for v in videos {
+                let mon = monitors.iter().find(|m| {
+                    m.x as u32 == v.target.0 && m.y as u32 == v.target.1
+                }).ok_or("could not match video window to monitor")?;
+                let crop = compute_crop(mon, span, vw, vh)?;
+                let new_vf = format!(
+                    "crop={}:{}:{}:{},scale={}:{}",
+                    crop.w, crop.h, crop.x, crop.y, mon.w, mon.h
+                );
+                set_mpv_property_string(v.mpv, "vf", &new_vf)?;
+                let cmd = format!("loadfile \"{}\" replace", new_path.replace('"', "\\\""));
+                let c = std::ffi::CString::new(cmd)?;
+                unsafe { check_mpv_error(mpv_command_string(v.mpv, c.as_ptr()))?; }
+            }
+        }
+        VideoMode::PerMonitor | VideoMode::On => {
+            // Each monitor has its own file. Change only the targeted
+            // window(s), or all if target_monitor is None.
+            for v in videos {
+                if let Some(t) = target_monitor {
+                    if v.monitor_index != t { continue; }
+                }
+                let cmd = format!("loadfile \"{}\" replace", new_path.replace('"', "\\\""));
+                let c = std::ffi::CString::new(cmd)?;
+                unsafe { check_mpv_error(mpv_command_string(v.mpv, c.as_ptr()))?; }
+            }
+        }
+    }
+
+    Ok(())
+}
 
     // ---- Click watcher ----
     // Re-lower windows if the WM raises them on click.
@@ -646,8 +711,17 @@ fn run_daemon(
     // Write the video window IDs so the GUI popup can set opacity on them
     // without needing xdotool or a WM query.
     let wid_file = format!("{}/video-windows", pid_dir);
+    // Write the current mode so the GUI popup can enable/disable
+    // Change Video accordingly.
+    let mode_file = format!("{}/video-mode", pid_dir);
+    let mode_str = match mode {
+        VideoMode::Span       => "span",
+        VideoMode::PerMonitor => "per-monitor",
+        VideoMode::On         => "on",
+    };
+    fs::write(&mode_file, mode_str)?;
     let wid_list: Vec<String> = videos.iter()
-        .map(|v| format!("{}:{}", v.wid, v.target.0))
+        .map(|v| format!("{}:{}", v.wid, v.monitor_index))
         .collect();
     fs::write(&wid_file, wid_list.join("\n"))?;
 
@@ -655,7 +729,8 @@ fn run_daemon(
     let (sig_tx, sig_rx) = mpsc::channel::<i32>();
     let sig_tx_dbus = sig_tx.clone();   // <-- clone before the OS signal thread consumes it
     let sig_rtmin = libc::SIGRTMIN();
-    let mut signals = Signals::new([SIGINT, sig_rtmin, SIGUSR1, SIGUSR2, SIGTERM])?;
+    let sig_rtmin_change = sig_rtmin + 1;
+    let mut signals = Signals::new([SIGINT, sig_rtmin, sig_rtmin_change, SIGUSR1, SIGUSR2, SIGTERM])?;
     thread::spawn(move || {
         for sig in signals.forever() {
             if sig_tx.send(sig).is_err() {
@@ -702,6 +777,32 @@ fn run_daemon(
                     eprintln!("toggle → pause");
                 }
             }
+            Ok(sig) if sig == sig_rtmin_change => {
+                let base = format!("/run/user/{}/ultraspan", uid);
+                let control_file = format!("{}/change-video", base);
+                let target_file = format!("{}/change-video-target", base);
+
+                let target_monitor: Option<usize> = fs::read_to_string(&target_file)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok());
+                let _ = fs::remove_file(&target_file);
+
+                match fs::read_to_string(&control_file) {
+                    Ok(raw) => {
+                        let new_path = raw.trim().to_string();
+                        if !new_path.is_empty() {
+                            match reload_video_in_place(
+                                &videos, monitors, &span, &new_path, mode, target_monitor,
+                            ) {
+                                Ok(()) => eprintln!("changed video to {} (target={:?})",
+                                                    new_path, target_monitor),
+                                Err(e) => eprintln!("change-video failed: {}", e),
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("change-video: cannot read: {}", e),
+                }
+            }
             Ok(SIGINT) | Ok(SIGTERM) => {
                 eprintln!("stop requested (SIGINT/SIGTERM)");
                 break;
@@ -729,6 +830,7 @@ fn run_daemon(
     }
     let _ = fs::remove_file(pid_file);
     let _ = fs::remove_file(&wid_file);
+    let _ = fs::remove_file(&mode_file);
     Ok(())
 }
 
