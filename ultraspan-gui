@@ -2,7 +2,7 @@
 # ============================================
 # Ultraspan GTK GUI
 # ============================================
-# Version 1.6.7
+# Version 1.6.8
 # ============================================
 
 from __future__ import annotations
@@ -2885,9 +2885,9 @@ def _open_change_video_dialog(app, target_monitor: int | None = None) -> None:
     except NameError:
         target_monitor = None
 
+    app._dialog_open = True
     for w in app.get_windows():
         w.set_visible(False)
-    app._dialog_open = True
 
     dialog = Gtk.FileDialog.new()
     dialog.set_title("Change video")
@@ -2913,10 +2913,9 @@ def _open_change_video_dialog(app, target_monitor: int | None = None) -> None:
             return
         if file:
             _send_change_video(file.get_path(), target_monitor)
-        # Close the dialog window explicitly before quitting
-        d.close()  # or GTK's FileDialog might not have close() — try:
-        # for w in app.get_windows(): w.set_visible(False)
         GTK['GLib'].timeout_add(100, lambda: app.quit() or False)
+
+    dialog.open(None, None, _cb)
 
 def _send_toggle_signal() -> None:
     import signal
@@ -3162,8 +3161,7 @@ def _popup_activate(app) -> None:
     box.append(_make_menu_row("settings", "preferences-system-symbolic", app))
 
     win.set_child(box)
-    # Hide while we move via xdotool — otherwise the user sees center→cursor jump.
-    win.set_opacity(0)
+    box.set_opacity(0)
     win.present()
 
     # Move the popup after it maps via xdotool as a WM workaround
@@ -3182,30 +3180,23 @@ def _popup_activate(app) -> None:
                 wids = res.stdout.split()
                 if wids:
                     for wid in wids:
+                        subprocess.run([
+                            'xprop', '-id', wid,
+                            '-f', '_NET_WM_WINDOW_TYPE', '32a',
+                            '-set', '_NET_WM_WINDOW_TYPE',
+                            '_NET_WM_WINDOW_TYPE_POPUP_MENU'
+                        ], check=False, timeout=2)
                         subprocess.run(
                             ['xdotool', 'windowmove', wid, str(int(x)), str(int(y))],
                             check=False, timeout=2
                         )
+                    break
             except Exception:
                 pass
             time.sleep(0.03)
         # Reveal after move + a short settle for GTK to finish CSD / layout
-        GTK['GLib'].timeout_add(80, lambda: win.set_opacity(1) or False)
+        GTK['GLib'].idle_add(lambda: box.set_opacity(1) or False)
     threading.Thread(target=_move_popup, daemon=True).start()
-
-    # Position at cursor. set_position after present() often gets
-    # overridden by the WM during initial map. The map signal fires
-    # at the moment the WM places the window, so setting position
-    # inside it wins the race.
-    def _on_map(w):
-        surf = w.get_surface()
-        if surf:
-            try:
-                surf.set_position(int(x), int(y))
-            except Exception:
-                pass
-        return False
-    win.connect('map', _on_map)
 
     # Dismiss on focus loss. Guarded with _was_active so an early
     # not-active notification (before the WM focuses the popup) doesn't
