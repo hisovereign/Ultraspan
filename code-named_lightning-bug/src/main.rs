@@ -1167,11 +1167,11 @@ fn spawn_click_watcher(window_ids: Vec<u32>) -> Result<(), Box<dyn std::error::E
                         std::thread::spawn(|| {
                             let _ = std::process::Command::new("systemd-run")
                                 .args(&["--user", "--no-block", "--quiet",
+                                        "--collect",
                                         "ultraspan-gui", "--popup"])
                                 .spawn();
                         });
                     }
-
                     // Re-lower on any click (existing behavior)
                     let _ = conn.configure_window(
                         wid,
