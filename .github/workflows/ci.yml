@@ -74,6 +74,11 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install libmpv
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libmpv-dev
+
       - name: Run cargo test
         working-directory: code-named_lightning-bug
-        run: cargo test --release
+        run: cargo test
