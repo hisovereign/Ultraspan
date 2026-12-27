@@ -561,6 +561,43 @@ fn get_video_dimensions(f: &str) -> Result<(u32, u32), Box<dyn std::error::Error
     }
 }
 
+fn read_volume() -> i64 {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    let path = std::path::PathBuf::from(home)
+        .join(".config")
+        .join("ultraspan")
+        .join("config");
+    if let Ok(text) = fs::read_to_string(&path) {
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim() == "video_volume" {
+                    return v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+    }
+    0
+}
+
+fn read_all_audio() -> bool {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    let path = std::path::PathBuf::from(home)
+        .join(".config")
+        .join("ultraspan")
+        .join("config");
+    if let Ok(text) = fs::read_to_string(&path) {
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim() == "video_all_audio" {
+                    let val = v.trim().to_lowercase();
+                    return matches!(val.as_str(), "true" | "yes" | "1" | "on");
+                }
+            }
+        }
+    }
+    false  // default: only the first instance plays audio
+}
+
 // ----------------------------------------------------------------------
 // Daemon
 // ----------------------------------------------------------------------
@@ -613,7 +650,7 @@ fn run_daemon(
             return Err("mpv_create failed".into());
         }
         
-        if let Err(e) = configure_mpv(mpv, p.crop.as_ref(), mon.w, mon.h, window, cfg) {
+        if let Err(e) = configure_mpv(mpv, p.crop.as_ref(), mon.w, mon.h, window, p.monitor_index, cfg) {
             unsafe { mpv_terminate_destroy(mpv); }
             return Err(e);
         }
@@ -690,6 +727,11 @@ fn reload_video_in_place(
         eprintln!("click watcher disabled by config");
     }
 
+    // ---- Audio policy ----
+    // By default only the first instance plays audio; the rest get aid=no.
+    // GUI toggle video_all_audio enables all instances.
+    apply_audio_policy(&videos, read_all_audio());
+
     // ---- Sync ----
     eprintln!("All windows ready — syncing playback");
     for v in &videos {
@@ -731,7 +773,9 @@ fn reload_video_in_place(
     let sig_tx_dbus = sig_tx.clone();   // <-- clone before the OS signal thread consumes it
     let sig_rtmin = libc::SIGRTMIN();
     let sig_rtmin_change = sig_rtmin + 1;
-    let mut signals = Signals::new([SIGINT, sig_rtmin, sig_rtmin_change, SIGUSR1, SIGUSR2, SIGTERM])?;
+    let sig_rtmin_volume = sig_rtmin + 2;
+    let sig_rtmin_audio = sig_rtmin + 3;
+    let mut signals = Signals::new([SIGINT, sig_rtmin, sig_rtmin_change, sig_rtmin_volume, sig_rtmin_audio, SIGUSR1, SIGUSR2, SIGTERM])?;
     thread::spawn(move || {
         for sig in signals.forever() {
             if sig_tx.send(sig).is_err() {
@@ -803,6 +847,31 @@ fn reload_video_in_place(
                     }
                     Err(e) => eprintln!("change-video: cannot read: {}", e),
                 }
+            }
+            Ok(sig) if sig == sig_rtmin_volume => {
+                let vol = read_volume();
+                if videos.is_empty() {
+                    eprintln!("volume signal received but no videos");
+                } else {
+                    let mut ok = 0usize;
+                    for v in &videos {
+                        match set_mpv_property_int64(v.mpv, "volume", vol) {
+                            Ok(()) => ok += 1,
+                            Err(e) => eprintln!(
+                                "volume set failed on monitor {}: {}",
+                                v.monitor_index, e
+                            ),
+                        }
+                    }
+                    eprintln!(
+                        "volume set to {}% on {}/{} video(s)",
+                        vol, ok, videos.len()
+                    );
+                }
+            }
+            Ok(sig) if sig == sig_rtmin_audio => {
+                let all_audio = read_all_audio();
+                apply_audio_policy(&videos, all_audio);
             }
             Ok(SIGINT) | Ok(SIGTERM) => {
                 eprintln!("stop requested (SIGINT/SIGTERM)");
@@ -1219,12 +1288,29 @@ fn spawn_click_watcher(window_ids: Vec<u32>) -> Result<(), Box<dyn std::error::E
 // mpv helpers
 // ----------------------------------------------------------------------
 
+fn apply_audio_policy(videos: &[VideoWindow], all_audio: bool) {
+    for (i, v) in videos.iter().enumerate() {
+        let aid = if all_audio || i == 0 { "auto" } else { "no" };
+        if let Err(e) = set_mpv_property_string(v.mpv, "aid", aid) {
+            eprintln!(
+                "audio policy failed on monitor {} (non-fatal): {}",
+                v.monitor_index, e
+            );
+        }
+    }
+    eprintln!(
+        "audio policy: all_audio={} on {} instance(s)",
+        all_audio, videos.len()
+    );
+}
+
 fn configure_mpv(
     mpv: *mut mpv_handle,
     crop: Option<&Crop>,
     win_w: u16,
     win_h: u16,
     wid: u32,
+    monitor_index: usize,
     cfg: &Config,
 ) -> Result<(), Box<dyn std::error::Error>> {
     assert!(!mpv.is_null(), "mpv handle must be non-null");
@@ -1233,9 +1319,6 @@ fn configure_mpv(
         assert!(c.w > 0 && c.h > 0, "crop dims must be positive");
     }
 
-    set_mpv_option_string(mpv, "loop", "yes")?;
-    set_mpv_option_string(mpv, "audio", "no")?;
-    set_mpv_option_string(mpv, "ao", "null")?;
     set_mpv_option_string(mpv, "vo", &cfg.vo)?;
     set_mpv_option_string(mpv, "hwdec", &cfg.hwdec)?;
     set_mpv_option_string(mpv, "scale", &cfg.scale)?;
@@ -1251,6 +1334,7 @@ fn configure_mpv(
     set_mpv_option_string(mpv, "input-cursor", "no")?;
     set_mpv_option_string(mpv, "pause", "yes")?;
     set_mpv_option_string(mpv, "stop-screensaver", "no")?;
+    set_mpv_option_string(mpv, "loop-file", "inf")?;
     if cfg.start > 0 {
         set_mpv_option_string(mpv, "start", &cfg.start.to_string())?;
     }
@@ -1271,8 +1355,19 @@ fn configure_mpv(
 
     unsafe { check_mpv_error(mpv_initialize(mpv))?; }
     set_mpv_property_int64(mpv, "wid", wid as i64)?;
-    Ok(())
-}
+     // Initial volume — applied to every mpv instance so span,
+     // per-monitor, and --on modes all start at the configured level.
+     // Best-effort: if audio can't init (sandbox blocks the pulse
+     // socket etc), don't fail the whole daemon.
+     let vol = read_volume();
+     if let Err(e) = set_mpv_property_int64(mpv, "volume", vol) {
+         eprintln!(
+             "volume init failed on monitor {} (non-fatal): {}",
+             monitor_index, e
+         );
+     }
+     Ok(())
+ }
 
 fn load_video(mpv: *mut mpv_handle, path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let cl = std::ffi::CString::new("loadfile")?;
