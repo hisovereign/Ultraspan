@@ -2,7 +2,7 @@
 # ============================================
 # Ultraspan GTK GUI
 # ============================================
-# Version 1.6.8
+# Version 1.7.0
 # ============================================
 
 from __future__ import annotations
@@ -77,6 +77,8 @@ class UltraspanConfig:
             'gui_skin_enabled': 'false',
             'gui_overlay_mode': 'auto',   # auto / dark / light
             'gui_bg_volume': '0',
+            'video_volume': '0',
+            'video_all_audio': 'false',
             'gui_bg_color': '',
             'wallpaper_folder': DEFAULT_FOLDER,
         }
@@ -346,12 +348,46 @@ def create_spin_row(title, subtitle, min_val, max_val, step, initial, on_changed
     return row, spin
 
 
+def _add_tooltip_above(widget, text: str):
+    """Attach a popover-based tooltip positioned ABOVE the widget.
+
+    GTK4's built-in set_tooltip_text has no positioning control and
+    defaults to below the widget when there's room — on the icon row
+    that puts them over the Apply button. Popovers let us pin to TOP
+    explicitly.
+
+    Returns the Gtk.Label so callers whose tooltip text changes at
+    runtime (play/pause) can set_text() on it.
+    """
+    popover = Gtk.Popover.new()
+    popover.set_has_arrow(False)
+    popover.set_position(Gtk.PositionType.TOP)
+    popover.set_autohide(False)
+    popover.set_can_target(False)
+    popover.add_css_class("ultraspan-tooltip")
+
+    label = Gtk.Label.new(text)
+    label.set_margin_top(6)
+    label.set_margin_bottom(6)
+    label.set_margin_start(10)
+    label.set_margin_end(10)
+    popover.set_child(label)
+    popover.set_parent(widget)
+
+    motion = Gtk.EventControllerMotion.new()
+    motion.connect('enter', lambda _c, _x, _y: popover.popup())
+    motion.connect('leave', lambda _c: popover.popdown())
+    widget.add_controller(motion)
+
+    return label
+
+
 # ----------------------------------------------------------------------
 # Main window
 # ----------------------------------------------------------------------
 class UltraspanWindow(GTK['Adw'].ApplicationWindow):
     def __init__(self, app) -> None:
-        super().__init__(application=app.app, title="Ultraspan Settings")
+        super().__init__(application=app.app, title="Ultraspan")
         self.app = app
         self.config = UltraspanConfig()
         self.set_default_size(427, 700)
@@ -474,6 +510,22 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         .cat-walker {
             font-size: 20px;
         }
+
+        /* Popover-based tooltips: match the built-in tooltip look.
+           The icon-row tooltips use a Gtk.Popover (not set_tooltip_text)
+           so we can pin position to TOP; this CSS makes them look like
+           the built-in tooltips on the Per-Monitor / Video buttons. */
+        popover.ultraspan-tooltip.background > contents,
+        popover.ultraspan-tooltip > contents {
+            background-color: rgba(0, 0, 0, 0.75);
+            border-radius: 6px;
+            box-shadow: none;
+            border: none;
+            padding: 0;
+        }
+        popover.ultraspan-tooltip label {
+            color: white;
+        }
         """)
         gtk['Gtk'].StyleContext.add_provider_for_display(
             gtk['Gdk'].Display.get_default(),
@@ -525,14 +577,14 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         self._view_stack.set_hexpand(True)
 
         # Title at top.
-        title_widget = gtk['Adw'].WindowTitle.new("Ultraspan Settings", "")
+        title_widget = gtk['Adw'].WindowTitle.new("Ultraspan", "")
         header = gtk['Adw'].HeaderBar.new()
         header.set_title_widget(title_widget)
 
         # Tab switcher (goes in bottom bar).
         switcher = gtk['Adw'].ViewSwitcher.new()
         switcher.set_stack(self._view_stack)
-        switcher.set_policy(gtk['Adw'].ViewSwitcherPolicy.WIDE)
+        switcher.set_policy(gtk['Adw'].ViewSwitcherPolicy.NARROW)
 
         toolbar = gtk['Adw'].ToolbarView.new()
         toolbar.add_top_bar(header)
@@ -588,7 +640,8 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         self._video_paused = False
         if hasattr(self, 'play_pause_btn'):
             self.play_pause_btn.set_icon_name("media-playback-start-symbolic")
-            self.play_pause_btn.set_tooltip_text("Pause video wallpaper")
+            if hasattr(self, '_play_pause_tooltip_label'):
+                self._play_pause_tooltip_label.set_text("Pause video wallpaper")
         def run():
             self._run_ultraspan(["restart-video"])
             GTK['GLib'].idle_add(lambda: btn.set_sensitive(True))
@@ -656,12 +709,14 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
             self._run_ultraspan_async(["resume-video"])
             self._video_paused = False
             btn.set_icon_name("media-playback-start-symbolic")
-            btn.set_tooltip_text("Pause video wallpaper")
+            if hasattr(self, '_play_pause_tooltip_label'):
+                self._play_pause_tooltip_label.set_text("Pause video wallpaper")
         else:
             self._run_ultraspan_async(["pause-video"])
             self._video_paused = True
             btn.set_icon_name("media-playback-pause-symbolic")
-            btn.set_tooltip_text("Resume video wallpaper")
+            if hasattr(self, '_play_pause_tooltip_label'):
+                self._play_pause_tooltip_label.set_text("Resume video wallpaper")
 
     def _on_video_stop_clicked(self, btn) -> None:
         if not self._is_video_running():
@@ -669,7 +724,8 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         self._run_ultraspan_async(["stop-video"])
         self._video_paused = False
         self.play_pause_btn.set_icon_name("media-playback-start-symbolic")
-        self.play_pause_btn.set_tooltip_text("Pause video wallpaper")
+        if hasattr(self, '_play_pause_tooltip_label'):
+            self._play_pause_tooltip_label.set_text("Pause video wallpaper")
 
     # ------------------------------------------------------------------
     # Page build
@@ -726,6 +782,7 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         gtk = GTK
         self._build_wallpapers_page(gtk)
         self._build_general_page(gtk)
+        self._build_video_page(gtk)
         self._build_rotation_page(gtk)
         self._build_status_page(gtk)
         self._on_wallpaper_mode_toggled(self.mode_wallpaper_btn)
@@ -828,7 +885,17 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         self.mode_wallpaper_btn.set_active(True)
 
         self.mode_per_monitor_btn = gtk['Gtk'].ToggleButton.new_with_label("Per‑Monitor")
+        self.mode_per_monitor_btn.set_tooltip_text(
+            "Assign a different image to each monitor. "
+            "Click an image to select it, then click the numbered "
+            "badge in the top-left corner to change its monitor."
+        )
         self.mode_video_btn = gtk['Gtk'].ToggleButton.new_with_label("Video")
+        self.mode_video_btn.set_tooltip_text(
+            "Assign a different video to each monitor. "
+            "Click a video to select it, then click the numbered "
+            "badge in the top-left corner to change its monitor."
+        )
 
         self.mode_per_monitor_btn.set_group(self.mode_wallpaper_btn)
         self.mode_video_btn.set_group(self.mode_wallpaper_btn)
@@ -918,22 +985,23 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         icon_row.set_halign(gtk['Gtk'].Align.END)
 
         refresh_btn = gtk['Gtk'].Button.new_from_icon_name("view-refresh-symbolic")
-        refresh_btn.set_tooltip_text("Refresh media and clear selection")
+        _add_tooltip_above(refresh_btn, "Refresh media and clear selection")
         refresh_btn.connect('clicked', self._on_refresh_images_clicked)
         icon_row.append(refresh_btn)
 
         folder_btn = gtk['Gtk'].Button.new_from_icon_name("folder-symbolic")
-        folder_btn.set_tooltip_text("Open wallpaper folder")
+        _add_tooltip_above(folder_btn, "Open wallpaper folder")
         folder_btn.connect('clicked', self._on_open_folder_clicked)
         icon_row.append(folder_btn)
 
         self.play_pause_btn = gtk['Gtk'].Button.new_from_icon_name("media-playback-start-symbolic")
-        self.play_pause_btn.set_tooltip_text("Pause video wallpaper")
+        self._play_pause_tooltip_label = _add_tooltip_above(
+            self.play_pause_btn, "Pause video wallpaper")
         self.play_pause_btn.connect('clicked', self._on_play_pause_clicked)
         icon_row.append(self.play_pause_btn)
 
         self.video_stop_btn = gtk['Gtk'].Button.new_from_icon_name("media-playback-stop-symbolic")
-        self.video_stop_btn.set_tooltip_text("Stop video wallpaper")
+        _add_tooltip_above(self.video_stop_btn, "Stop video wallpaper")
         self.video_stop_btn.connect('clicked', self._on_video_stop_clicked)
         icon_row.append(self.video_stop_btn)
 
@@ -963,7 +1031,6 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         self._build_display_mode_section(gtk, page)
         self._build_background_section(gtk, page)
         self._build_general_settings_section(gtk, page)
-        self._build_video_settings_section(gtk, page)
         self._build_backend_section(gtk, page)
         self._build_auto_services_section(gtk, page)
         self._build_custom_background_section(gtk, page)
@@ -1052,11 +1119,43 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         group.add(workspace_row)
         self.workspace_row = workspace_row
 
-    def _build_video_settings_section(self, gtk, page) -> None:
+    def _build_video_page(self, gtk) -> None:
+        page = gtk['Adw'].PreferencesPage.new()
+        page.set_title("Video")
+        page.set_icon_name("media-playback-start-symbolic")
+        self._add_page(page)
+        self._build_video_playback_section(gtk, page)
+        self._build_video_daemon_section(gtk, page)
+
+    def _build_video_playback_section(self, gtk, page) -> None:
         group = gtk['Adw'].PreferencesGroup.new()
-        group.set_title("  Video")
-        group.set_description("  Live wallpaper settings")
+        group.set_title("  Playback")
+        group.set_description("  Audio and playback for the live wallpaper")
         page.add(group)
+
+        volume_row = gtk['Adw'].ActionRow.new()
+        volume_row.set_title("Volume")
+        volume_row.set_subtitle("Audio volume for the video wallpaper")
+        volume_scale = gtk['Gtk'].Scale.new_with_range(
+            gtk['Gtk'].Orientation.HORIZONTAL, 0, 100, 1)
+        volume_scale.set_value(self.config.get_int('video_volume'))
+        volume_scale.set_hexpand(True)
+        volume_scale.connect('value-changed', self._on_video_volume_changed)
+        volume_row.add_suffix(volume_scale)
+        volume_row.set_activatable_widget(volume_scale)
+        group.add(volume_row)
+        self.video_volume_scale = volume_scale
+        self.video_volume_row = volume_row
+
+        all_audio_row = gtk['Adw'].SwitchRow.new()
+        all_audio_row.set_title("Play audio on all monitors")
+        all_audio_row.set_subtitle(
+            "By default only the first monitor plays audio. "
+            "Enable to play on every monitor simultaneously.")
+        all_audio_row.set_active(self.config.get_bool('video_all_audio'))
+        all_audio_row.connect('notify::active', self._on_video_all_audio_toggled)
+        group.add(all_audio_row)
+        self.video_all_audio_row = all_audio_row
 
         grace_row, self.video_grace_spin = create_spin_row(
             "Fullscreen grace period",
@@ -1065,17 +1164,6 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
             self._on_fullscreen_grace_changed,
         )
         group.add(grace_row)
-
-        daemon_cfg = read_daemon_config()
-        current = daemon_cfg.get('click_relower', 'true').lower() in ('true', 'yes', '1', 'on')
-        click_row = gtk['Adw'].SwitchRow.new()
-        click_row.set_title("Re-lower window on click")
-        click_row.set_subtitle("Prevents the wallpaper briefly flashing to the front when clicked "
-                               "(requires video restart)")
-        click_row.set_active(current)
-        click_row.connect('notify::active', self._on_click_relower_toggled)
-        group.add(click_row)
-        self.click_relower_row = click_row
 
         restart_row = gtk['Adw'].ActionRow.new()
         restart_row.set_title("Restart video")
@@ -1086,6 +1174,174 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         restart_row.add_suffix(self.restart_btn)
         restart_row.set_activatable_widget(self.restart_btn)
         group.add(restart_row)
+
+    def _build_video_daemon_section(self, gtk, page) -> None:
+        group = gtk['Adw'].PreferencesGroup.new()
+        group.set_title("  Player")
+        group.set_description("  mpv settings — changes take effect on next video restart")
+        page.add(group)
+
+        daemon = read_daemon_config()
+
+        # Video output (vo)
+        vo_options = ["gpu-next", "gpu", "x11", "wlshm", "dmabuf-wayland"]
+        vo_row = gtk['Adw'].ComboRow.new()
+        vo_row.set_title("Video output")
+        vo_row.set_subtitle("mpv video output driver")
+        vo_model = gtk['Gtk'].StringList.new(vo_options)
+        vo_row.set_model(vo_model)
+        vo_row.set_selected(self._get_index(vo_model, daemon.get('vo', 'gpu-next')))
+        vo_row.connect('notify::selected',
+                       self._make_daemon_combo_handler('vo'))
+        group.add(vo_row)
+        self.vo_row = vo_row
+
+        # Hardware decoding (hwdec)
+        hwdec_options = ["auto-safe", "auto", "no", "vaapi", "nvdec", "vulkan", "auto-copy"]
+        hwdec_row = gtk['Adw'].ComboRow.new()
+        hwdec_row.set_title("Hardware decoding")
+        hwdec_row.set_subtitle("Hardware-accelerated decoding mode")
+        hwdec_model = gtk['Gtk'].StringList.new(hwdec_options)
+        hwdec_row.set_model(hwdec_model)
+        hwdec_row.set_selected(self._get_index(hwdec_model, daemon.get('hwdec', 'auto-safe')))
+        hwdec_row.connect('notify::selected',
+                          self._make_daemon_combo_handler('hwdec'))
+        group.add(hwdec_row)
+        self.hwdec_row = hwdec_row
+
+        # Scaling filter (scale)
+        scale_options = ["bilinear", "bicubic", "lanczos", "spline36",
+                         "ewa_lanczos", "mitchell", "catmull_rom"]
+        scale_row = gtk['Adw'].ComboRow.new()
+        scale_row.set_title("Scaling filter")
+        scale_row.set_subtitle("Filter used when resizing video")
+        scale_model = gtk['Gtk'].StringList.new(scale_options)
+        scale_row.set_model(scale_model)
+        scale_row.set_selected(self._get_index(scale_model, daemon.get('scale', 'bilinear')))
+        scale_row.connect('notify::selected',
+                          self._make_daemon_combo_handler('scale'))
+        group.add(scale_row)
+        self.scale_filter_row = scale_row
+
+        # Framedrop
+        framedrop_options = ["vo", "decoder", "decoder+vo", "no"]
+        framedrop_row = gtk['Adw'].ComboRow.new()
+        framedrop_row.set_title("Framedrop")
+        framedrop_row.set_subtitle("When to drop frames if decoding falls behind")
+        framedrop_model = gtk['Gtk'].StringList.new(framedrop_options)
+        framedrop_row.set_model(framedrop_model)
+        framedrop_row.set_selected(self._get_index(framedrop_model, daemon.get('framedrop', 'vo')))
+        framedrop_row.connect('notify::selected',
+                              self._make_daemon_combo_handler('framedrop'))
+        group.add(framedrop_row)
+        self.framedrop_row = framedrop_row
+
+        # Start position
+        try:
+            start_val = int(daemon.get('start', '0') or '0')
+        except (ValueError, TypeError):
+            start_val = 0
+        start_row, self.video_start_spin = create_spin_row(
+            "Start position (seconds)",
+            "Seek to this position when the video starts",
+            0, 3600, 1, start_val,
+            self._make_daemon_spin_handler('start'),
+        )
+        group.add(start_row)
+
+        # Tick seconds
+        try:
+            tick_val = int(daemon.get('tick_seconds', '15') or '15')
+        except (ValueError, TypeError):
+            tick_val = 15
+        tick_row, self.video_tick_spin = create_spin_row(
+            "Sync interval (seconds)",
+            "How often the daemon checks playback drift",
+            1, 300, 1, tick_val,
+            self._make_daemon_spin_handler('tick_seconds'),
+        )
+        group.add(tick_row)
+
+        # Log file (display only — edit video-daemon.conf to change)
+        log_path = daemon.get('log_file', '/tmp/mpv.log')
+        log_row = gtk['Adw'].ActionRow.new()
+        log_row.set_title("mpv log file")
+        log_row.set_subtitle(log_path if log_path else "disabled")
+        group.add(log_row)
+        self.video_log_row = log_row
+
+        # Toggle switches
+        for key, title, subtitle, attr in (
+            ('screensaver_pause', 'Pause on screensaver',
+             'Pause video when the screensaver activates', 'screensaver_pause_row'),
+            ('suspend_pause', 'Pause on suspend',
+             'Pause video when the system suspends', 'suspend_pause_row'),
+            ('click_relower', 'Re-lower window on click',
+             'Prevent the wallpaper from flashing to the front when clicked',
+             'click_relower_row'),
+        ):
+            val = daemon.get(key, 'true').lower()
+            active = val in ('true', 'yes', '1', 'on')
+            row = gtk['Adw'].SwitchRow.new()
+            row.set_title(title)
+            row.set_subtitle(subtitle)
+            row.set_active(active)
+            row.connect('notify::active',
+                        self._make_daemon_switch_handler(key))
+            group.add(row)
+            setattr(self, attr, row)
+
+    def _on_video_volume_changed(self, scale, *args) -> None:
+        if getattr(self, '_updating_widgets', False):
+            return
+        if getattr(self, '_video_volume_timeout', None):
+            GTK['GLib'].source_remove(self._video_volume_timeout)
+        self._video_volume_timeout = GTK['GLib'].timeout_add(
+            150, self._commit_video_volume, scale)
+
+    def _commit_video_volume(self, scale):
+        self._video_volume_timeout = None
+        val = int(scale.get_value())
+        self.config.set('video_volume', str(val))
+        _set_video_volume(val)  # module-level helper — writes config + signals daemon
+        return False
+
+    def _on_video_all_audio_toggled(self, row, *args) -> None:
+        if getattr(self, '_updating_widgets', False):
+            return
+        _set_video_all_audio(row.get_active())
+
+    def _make_daemon_combo_handler(self, key: str):
+        def handler(row, *args):
+            if getattr(self, '_updating_widgets', False):
+                return
+            val = row.get_model().get_string(row.get_selected())
+            try:
+                write_daemon_config({key: val})
+            except OSError as e:
+                print(f"Failed to write daemon config: {e}", file=sys.stderr)
+        return handler
+
+    def _make_daemon_spin_handler(self, key: str):
+        def handler(spin, *args):
+            if getattr(self, '_updating_widgets', False):
+                return
+            val = int(spin.get_value())
+            try:
+                write_daemon_config({key: str(val)})
+            except OSError as e:
+                print(f"Failed to write daemon config: {e}", file=sys.stderr)
+        return handler
+
+    def _make_daemon_switch_handler(self, key: str):
+        def handler(row, *args):
+            if getattr(self, '_updating_widgets', False):
+                return
+            try:
+                write_daemon_config({key: 'true' if row.get_active() else 'false'})
+            except OSError as e:
+                print(f"Failed to write daemon config: {e}", file=sys.stderr)
+        return handler
 
     def _build_backend_section(self, gtk, page) -> None:
         group = gtk['Adw'].PreferencesGroup.new()
@@ -2697,6 +2953,16 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
                 if int(self._gui_bg_volume_scale.get_value()) != new_vol:
                     self._gui_bg_volume_scale.set_value(new_vol)
 
+            if hasattr(self, 'video_volume_scale') and self.video_volume_scale is not None:
+                new_vol = self.config.get_int('video_volume')
+                if int(self.video_volume_scale.get_value()) != new_vol:
+                    self.video_volume_scale.set_value(new_vol)
+
+            if hasattr(self, 'video_all_audio_row') and self.video_all_audio_row is not None:
+                new_aa = self.config.get_bool('video_all_audio')
+                if self.video_all_audio_row.get_active() != new_aa:
+                    self.video_all_audio_row.set_active(new_aa)
+
             if self._autostart_daemon_switch is not None:
                 auto = self._is_autostart_enabled()
                 if self._autostart_daemon_switch.get_active() != auto:
@@ -2733,9 +2999,61 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
             if self.multi_random_row.get_active() != new_mr:
                 self.multi_random_row.set_active(new_mr)
             self.refresh_spin.set_value(self.config.get_int('refresh_interval'))
+            self._update_daemon_widgets()
             self._update_service_status()
         finally:
             self._updating_widgets = False
+
+    def _update_daemon_widgets(self) -> None:
+        if not hasattr(self, 'vo_row'):
+            return  # daemon widgets not yet built
+        daemon = read_daemon_config()
+
+        def _update_combo(row, key, default):
+            val = daemon.get(key, default)
+            idx = self._get_index(row.get_model(), val)
+            if row.get_selected() != idx:
+                row.set_selected(idx)
+
+        _update_combo(self.vo_row, 'vo', 'gpu-next')
+        if hasattr(self, 'hwdec_row'):
+            _update_combo(self.hwdec_row, 'hwdec', 'auto-safe')
+        if hasattr(self, 'scale_filter_row'):
+            _update_combo(self.scale_filter_row, 'scale', 'bilinear')
+        if hasattr(self, 'framedrop_row'):
+            _update_combo(self.framedrop_row, 'framedrop', 'vo')
+
+        if hasattr(self, 'video_start_spin'):
+            try:
+                new_start = int(daemon.get('start', '0') or '0')
+            except (ValueError, TypeError):
+                new_start = 0
+            if int(self.video_start_spin.get_value()) != new_start:
+                self.video_start_spin.set_value(new_start)
+
+        if hasattr(self, 'video_tick_spin'):
+            try:
+                new_tick = int(daemon.get('tick_seconds', '15') or '15')
+            except (ValueError, TypeError):
+                new_tick = 15
+            if int(self.video_tick_spin.get_value()) != new_tick:
+                self.video_tick_spin.set_value(new_tick)
+
+        if hasattr(self, 'video_log_row'):
+            log_path = daemon.get('log_file', '/tmp/mpv.log')
+            self.video_log_row.set_subtitle(log_path if log_path else "disabled")
+
+        for attr, key in (
+            ('screensaver_pause_row', 'screensaver_pause'),
+            ('suspend_pause_row', 'suspend_pause'),
+        ):
+            row = getattr(self, attr, None)
+            if row is None:
+                continue
+            val = daemon.get(key, 'true').lower()
+            active = val in ('true', 'yes', '1', 'on')
+            if row.get_active() != active:
+                row.set_active(active)
 
     # ------------------------------------------------------------------
     # Monitors for config / daemon
@@ -2776,9 +3094,32 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
 class UltraspanApp:
     def __init__(self) -> None:
         gtk = GTK
-        self.app = gtk['Adw'].Application.new(APP_ID, gtk['Gio'].ApplicationFlags.FLAGS_NONE)
+        self.app = gtk['Adw'].Application.new(
+            APP_ID,
+            gtk['Gio'].ApplicationFlags.HANDLES_COMMAND_LINE,
+        )
+        self.app.connect('command-line', self.do_command_line)
         self.app.connect('activate', self.do_activate)
         self.window = None
+        self.target_page = None
+
+    def do_command_line(self, app, command_line) -> int:
+        # Parse our custom --page <name> argument. Fires on every launch,
+        # including when the window is already open (GApplication forwards
+        # the second instance's args over D-Bus). The target_page is then
+        # consumed by do_activate below.
+        args = command_line.get_arguments()
+        target_page = None
+        i = 1
+        while i < len(args):
+            if args[i] == '--page' and i + 1 < len(args):
+                target_page = args[i + 1]
+                i += 2
+            else:
+                i += 1
+        self.target_page = target_page
+        app.activate()
+        return 0
 
     def do_activate(self, app) -> None:
         if not self.window:
@@ -2787,6 +3128,11 @@ class UltraspanApp:
             # _maybe_present_when_ready in UltraspanWindow)
         else:
             self.window.present()
+        if getattr(self, 'target_page', None):
+            try:
+                self.window._view_stack.set_visible_child_name(self.target_page)
+            except Exception:
+                pass
         gtk = GTK
         gtk['GLib'].idle_add(self.window._populate_wallpaper_list_async)
         gtk['GLib'].idle_add(self.window._check_script_available)
@@ -2824,15 +3170,30 @@ def _load_popup_css() -> None:
     )
 
 
-def _spawn_main_gui() -> None:
+def _spawn_main_gui(target_page: str | None = None) -> None:
     # Spawn via systemd-run so it lands in a NEW cgroup. Without this,
     # the main GUI gets killed by the popup's own systemd unit cleanup
     # (KillMode=control-group kills all processes in the cgroup when the
     # popup's main process exits — which happens ~50ms after app.quit()).
-    subprocess.Popen([
+    #
+    # Resolve the binary path from our own argv[0] when possible so we
+    # spawn the SAME copy that launched the popup (dev build vs release
+    # build mismatch caused the lightning-bug confusion earlier).
+    gui_bin = ""
+    if sys.argv and sys.argv[0]:
+        candidate = os.path.realpath(sys.argv[0])
+        if os.path.isfile(candidate):
+            gui_bin = candidate
+    if not gui_bin:
+        gui_bin = shutil.which("ultraspan-gui") or "ultraspan-gui"
+
+    cmd = [
         "systemd-run", "--user", "--no-block", "--quiet",
-        "ultraspan-gui",
-    ])
+        gui_bin,
+    ]
+    if target_page:
+        cmd.extend(["--page", target_page])
+    subprocess.Popen(cmd)
 
 def _get_video_mode() -> str:
     mode_file = f"/run/user/{os.getuid()}/ultraspan/video-mode"
@@ -2928,6 +3289,97 @@ def _send_toggle_signal() -> None:
         except (ValueError, ProcessLookupError, PermissionError, OSError):
             pass
 
+def _get_video_volume() -> int:
+    cfg = UltraspanConfig()
+    return cfg.get_int('video_volume')
+
+
+def _set_video_volume(percent: int) -> None:
+    import signal
+    percent = max(0, min(100, int(percent)))
+    cfg = UltraspanConfig()
+    cfg.set('video_volume', str(percent))
+
+    pid_file = os.path.join(CONFIG_DIR, "video.pid")
+    try:
+        with open(pid_file) as pf:
+            pid = int(pf.read().strip())
+        os.kill(pid, signal.SIGRTMIN + 2)
+    except (OSError, ValueError):
+        pass
+
+
+def _set_video_all_audio(enabled: bool) -> None:
+    import signal
+    cfg = UltraspanConfig()
+    cfg.set('video_all_audio', 'true' if enabled else 'false')
+
+    pid_file = os.path.join(CONFIG_DIR, "video.pid")
+    try:
+        with open(pid_file) as pf:
+            pid = int(pf.read().strip())
+        os.kill(pid, signal.SIGRTMIN + 3)
+    except (OSError, ValueError):
+        pass
+
+
+def _open_sound_dialog(app) -> None:
+    # Hide popup first
+    for w in app.get_windows():
+        w.set_visible(False)
+
+    # Adw.AlertDialog is the modern replacement for MessageDialog
+    if hasattr(Adw, 'AlertDialog'):
+        dialog = Adw.AlertDialog.new(
+            "Video Sound",
+            "Volume for the video wallpaper"
+        )
+    else:
+        dialog = Adw.MessageDialog.new(
+            None, "Video Sound", "Volume for the video wallpaper"
+        )
+    dialog.add_response("close", "Close")
+    dialog.set_default_response("close")
+    dialog.set_close_response("close")
+
+    # Slider row as extra content
+    box = Gtk.Box.new(Gtk.Orientation.HORIZONTAL, 12)
+    box.set_margin_top(8)
+    box.set_margin_bottom(8)
+
+    slider = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+    slider.set_value(_get_video_volume())
+    slider.set_hexpand(True)
+    slider.set_draw_value(False)
+
+    value_label = Gtk.Label.new(f"{int(slider.get_value())}%")
+    value_label.set_size_request(50, -1)
+
+    def _on_value(s):
+        value_label.set_text(f"{int(s.get_value())}%")
+
+    slider.connect('value-changed', _on_value)
+
+    # Debounce — rapid drags don't spam signals
+    pending = [None]
+
+    def _schedule(s):
+        if pending[0] is not None:
+            GLib.source_remove(pending[0])
+        def _commit():
+            pending[0] = None
+            _set_video_volume(int(s.get_value()))
+            return False
+        pending[0] = GLib.timeout_add(150, _commit)
+
+    slider.connect('value-changed', _schedule)
+
+    box.append(slider)
+    box.append(value_label)
+    dialog.set_extra_child(box)
+
+    dialog.connect('response', lambda d, r: app.quit())
+    dialog.present()
 
 def _set_opacity_on_video_windows(percent: int, monitor_index: int | None = None) -> None:
     wid_file = f"/run/user/{os.getuid()}/ultraspan/video-windows"
@@ -2968,6 +3420,9 @@ def _popup_run_action(action: str, app) -> None:
             target = app._popup_target[0]
         _open_change_video_dialog(app, target)
         return
+    if action == "sound":
+        _open_sound_dialog(app)
+        return
 
     app.quit()
 
@@ -2979,13 +3434,14 @@ def _popup_run_action(action: str, app) -> None:
         percent = int(action.split("-")[1])
         _set_opacity_on_video_windows(percent)
     elif action == "settings":
-        _spawn_main_gui()
+        _spawn_main_gui(target_page="video")
 
 
 def _make_menu_row(action: str, icon: str, app) -> Gtk.Button:
     label_map = {
         "toggle-play": "Play / Pause",
         "stop-video":  "Stop Video",
+        "sound":       "Sound…",
         "opacity-100": "Opacity: 100%",
         "opacity-75":  "Opacity: 75%",
         "opacity-50":  "Opacity: 50%",
@@ -3103,6 +3559,7 @@ def _popup_activate(app) -> None:
         target_row.set_margin_bottom(6)
 
         lbl = Gtk.Label.new("Target:")
+        lbl.set_tooltip_text("Applies to Opacity and Change Video only")
         lbl.set_margin_end(6)
         target_row.append(lbl)
 
@@ -3158,6 +3615,7 @@ def _popup_activate(app) -> None:
 
     # --- Bottom actions ---
     box.append(_make_menu_row("change-video", "folder-open-symbolic", app))
+    box.append(_make_menu_row("sound", "audio-volume-high-symbolic", app))
     box.append(_make_menu_row("settings", "preferences-system-symbolic", app))
 
     win.set_child(box)
