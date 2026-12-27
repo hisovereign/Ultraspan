@@ -77,7 +77,7 @@ jobs:
       - name: Install libmpv
         run: |
           sudo apt-get update
-          sudo apt-get install -y libmpv-dev
+          sudo apt-get install -y libmpv-dev pkg-config
 
       - name: Run cargo test
         working-directory: code-named_lightning-bug
