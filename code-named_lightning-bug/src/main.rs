@@ -32,7 +32,7 @@ const MIN_CROP_DIMENSION: i32 = 16;
 // Types
 // ----------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Monitor {
     x: i16,
     y: i16,
@@ -419,6 +419,7 @@ impl Span {
     }
 }
 
+#[derive(Debug, PartialEq)]
 struct Crop {
     x: i32,
     y: i32,
@@ -1329,4 +1330,335 @@ fn check_mpv_error(code: c_int) -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("mpv error {}", code).into());
     }
     Ok(())
+}
+// ----------------------------------------------------------------------
+// Tests — Tier 2 (pure logic, no display, no mpv, no X11)
+// ----------------------------------------------------------------------
+//
+// Run with: cargo test
+// These are compiled ONLY for test builds (`#[cfg(test)]`) and never
+// included in the release binary.
+//
+// Note: `compute_crop` has `is_portrait = false` hardcoded — the portrait
+// branch is dead code (kept for future portrait video support). All
+// compute_crop tests below exercise the landscape path only.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- helpers ----
+
+    fn mon(x: i16, y: i16, w: u16, h: u16) -> Monitor {
+        Monitor { x, y, w, h }
+    }
+
+    fn span_of(mons: &[Monitor]) -> Span {
+        Span::from(mons)
+    }
+
+    /// Path that always exists — the test binary itself.
+    fn existing_path() -> String {
+        std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .to_string()
+    }
+
+    // --------------------------------------------------------------
+    // Span::from
+    // --------------------------------------------------------------
+
+    #[test]
+    fn span_single_monitor() {
+        let mons = vec![mon(0, 0, 1920, 1080)];
+        let s = span_of(&mons);
+        assert_eq!(s.min_x, 0);
+        assert_eq!(s.min_y, 0);
+        assert_eq!(s.total_w, 1920);
+        assert_eq!(s.total_h, 1080);
+    }
+
+    #[test]
+    fn span_two_monitors_side_by_side() {
+        let mons = vec![mon(0, 0, 1920, 1080), mon(1920, 0, 1920, 1080)];
+        let s = span_of(&mons);
+        assert_eq!(s.total_w, 3840);
+        assert_eq!(s.total_h, 1080);
+    }
+
+    #[test]
+    fn span_offset_monitors_min_x_not_zero() {
+        // Primary monitor not at origin — min_x should still be found
+        let mons = vec![mon(100, 0, 1920, 1080), mon(2020, 0, 1920, 1080)];
+        let s = span_of(&mons);
+        assert_eq!(s.min_x, 100);
+        assert_eq!(s.total_w, 3840);
+    }
+
+    #[test]
+    fn span_user_actual_layout() {
+        // User's real setup (post sort by x):
+        //   [0] 2560x1440+0+1080
+        //   [1] 1920x1080+640+0
+        //   [2] 1920x1080+2560+1080
+        let mons = vec![
+            mon(0, 1080, 2560, 1440),
+            mon(640, 0, 1920, 1080),
+            mon(2560, 1080, 1920, 1080),
+        ];
+        let s = span_of(&mons);
+        assert_eq!(s.min_x, 0);
+        assert_eq!(s.min_y, 0);
+        assert_eq!(s.total_w, 4480);   // max_x = 2560 + 1920
+        assert_eq!(s.total_h, 2520);   // max_y = 1080 + 1440
+    }
+
+    #[test]
+    fn span_empty_list() {
+        let s = span_of(&[]);
+        assert_eq!(s.total_w, 0);
+        assert_eq!(s.total_h, 0);
+    }
+
+    // --------------------------------------------------------------
+    // parse_monitor_line
+    // --------------------------------------------------------------
+
+    #[test]
+    fn parse_first_monitor_line() {
+        // xrandr typical line
+        let line = " 0: +*DisplayPort-0 2560/597x1440/336+0+1080  DisplayPort-0";
+        let m = parse_monitor_line(line).expect("should parse");
+        assert_eq!(m.x, 0);
+        assert_eq!(m.y, 1080);
+        assert_eq!(m.w, 2560);
+        assert_eq!(m.h, 1440);
+    }
+
+    #[test]
+    fn parse_second_monitor_line() {
+        let line = " 1: +DisplayPort-1 1920/527x1080/296+640+0  DisplayPort-1";
+        let m = parse_monitor_line(line).expect("should parse");
+        assert_eq!(m.x, 640);
+        assert_eq!(m.y, 0);
+        assert_eq!(m.w, 1920);
+        assert_eq!(m.h, 1080);
+    }
+
+    #[test]
+    fn parse_rejects_header_line() {
+        assert!(parse_monitor_line("Monitors: 3").is_none());
+    }
+
+    #[test]
+    fn parse_rejects_too_few_tokens() {
+        assert!(parse_monitor_line(" 0: DisplayPort-0").is_none());
+    }
+
+    #[test]
+    fn parse_rejects_no_plus_offsets() {
+        // Geometry token must have '+' for x/y offsets
+        assert!(parse_monitor_line(" 0: +*DisplayPort-0 2560x1440  DisplayPort-0").is_none());
+    }
+
+    #[test]
+    fn parse_rejects_non_numeric() {
+        let line = " 0: +DisplayPort-0 foo/barxbaz/qux+not+numbers  DP";
+        assert!(parse_monitor_line(line).is_none());
+    }
+
+    // --------------------------------------------------------------
+    // compute_crop — landscape path
+    // --------------------------------------------------------------
+
+    #[test]
+    fn crop_single_monitor_matches_video_1to1() {
+        let mons = vec![mon(0, 0, 1920, 1080)];
+        let s = span_of(&mons);
+        let c = compute_crop(&mons[0], &s, 1920, 1080).unwrap();
+        assert_eq!(c, Crop { x: 0, y: 0, w: 1920, h: 1080 });
+    }
+
+    #[test]
+    fn crop_two_monitors_side_by_side_1to1() {
+        // Span 3840x1080 matches video 3840x1080 — each monitor gets
+        // the exact half it sits over
+        let mons = vec![mon(0, 0, 1920, 1080), mon(1920, 0, 1920, 1080)];
+        let s = span_of(&mons);
+
+        let c0 = compute_crop(&mons[0], &s, 3840, 1080).unwrap();
+        assert_eq!(c0, Crop { x: 0, y: 0, w: 1920, h: 1080 });
+
+        let c1 = compute_crop(&mons[1], &s, 3840, 1080).unwrap();
+        assert_eq!(c1, Crop { x: 1920, y: 0, w: 1920, h: 1080 });
+    }
+
+    #[test]
+    fn crop_two_monitors_video_smaller_than_span() {
+        // Video is 1920x1080 — half the span width. Each monitor gets
+        // half of the video (scaled), full height
+        let mons = vec![mon(0, 0, 1920, 1080), mon(1920, 0, 1920, 1080)];
+        let s = span_of(&mons);
+
+        let c0 = compute_crop(&mons[0], &s, 1920, 1080).unwrap();
+        assert_eq!(c0.x, 0);
+        assert_eq!(c0.w, 960);   // 1920 * (1920/3840)
+        assert_eq!(c0.h, 1080);  // full height
+
+        let c1 = compute_crop(&mons[1], &s, 1920, 1080).unwrap();
+        assert_eq!(c1.x, 960);
+        assert_eq!(c1.w, 960);
+    }
+
+    #[test]
+    fn crop_user_actual_3mon_layout_middle_monitor() {
+        // The user's real mixed-dimension setup:
+        //   [0] 2560x1440+0+1080    left-bottom
+        //   [1] 1920x1080+640+0     middle-top
+        //   [2] 1920x1080+2560+1080 right-bottom
+        // Video 4480x2520 matches span 1:1
+        let mons = vec![
+            mon(0, 1080, 2560, 1440),
+            mon(640, 0, 1920, 1080),
+            mon(2560, 1080, 1920, 1080),
+        ];
+        let s = span_of(&mons);
+
+        // Middle-top monitor: crop starts at (640, 0), size 1920x1080
+        let c = compute_crop(&mons[1], &s, 4480, 2520).unwrap();
+        assert_eq!(c, Crop { x: 640, y: 0, w: 1920, h: 1080 });
+    }
+
+    #[test]
+    fn crop_rejects_video_too_small_for_span() {
+        // 10 monitors spanning 19200 wide; video only 100 wide
+        // Crop width per monitor = 1920/19200 * 100 = 10 → below 16 (MIN_CROP_DIMENSION)
+        let mons: Vec<Monitor> = (0..10).map(|i| mon(i * 1920, 0, 1920, 1080)).collect();
+        let s = span_of(&mons);
+        let r = compute_crop(&mons[0], &s, 100, 1080);
+        assert!(r.is_err(), "expected error for crop too small, got {:?}", r);
+    }
+
+    // --------------------------------------------------------------
+    // build_plan
+    // --------------------------------------------------------------
+
+    #[test]
+    fn build_plan_span_produces_one_window_per_monitor() {
+        let mons = vec![mon(0, 0, 1920, 1080), mon(1920, 0, 1920, 1080)];
+        let s = span_of(&mons);
+        let src = VideoSource::Span {
+            path: "/tmp/a.mp4".to_string(),
+            vw: 3840,
+            vh: 1080,
+        };
+        let plan = build_plan(&src, &mons, &s).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].monitor_index, 0);
+        assert_eq!(plan[1].monitor_index, 1);
+        assert!(plan[0].crop.is_some());
+        assert!(plan[1].crop.is_some());
+        assert_eq!(plan[0].video_path, "/tmp/a.mp4");
+        assert_eq!(plan[1].video_path, "/tmp/a.mp4");
+    }
+
+    #[test]
+    fn build_plan_per_monitor_matches_count() {
+        let mons = vec![mon(0, 0, 1920, 1080), mon(1920, 0, 1920, 1080)];
+        let s = span_of(&mons);
+        let src = VideoSource::PerMonitor {
+            paths: vec!["/tmp/a.mp4".to_string(), "/tmp/b.mp4".to_string()],
+        };
+        let plan = build_plan(&src, &mons, &s).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert!(plan[0].crop.is_none());    // per-monitor has no crop
+        assert!(plan[1].crop.is_none());
+        assert_eq!(plan[0].video_path, "/tmp/a.mp4");
+        assert_eq!(plan[1].video_path, "/tmp/b.mp4");
+    }
+
+    #[test]
+    fn build_plan_per_monitor_count_mismatch_errors() {
+        let mons = vec![
+            mon(0, 0, 1920, 1080),
+            mon(1920, 0, 1920, 1080),
+            mon(3840, 0, 1920, 1080),
+        ];
+        let s = span_of(&mons);
+        // Only 1 path for 3 monitors → error
+        let src = VideoSource::PerMonitor {
+            paths: vec!["/tmp/a.mp4".to_string()],
+        };
+        assert!(build_plan(&src, &mons, &s).is_err());
+    }
+
+    #[test]
+    fn build_plan_on_sorts_by_monitor_index() {
+        let mons = vec![
+            mon(0, 0, 1920, 1080),
+            mon(1920, 0, 1920, 1080),
+            mon(3840, 0, 1920, 1080),
+        ];
+        let s = span_of(&mons);
+        // Input deliberately out of order
+        let src = VideoSource::On(vec![
+            (2, "/tmp/c.mp4".to_string()),
+            (0, "/tmp/a.mp4".to_string()),
+        ]);
+        let plan = build_plan(&src, &mons, &s).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].monitor_index, 0);
+        assert_eq!(plan[0].video_path, "/tmp/a.mp4");
+        assert_eq!(plan[1].monitor_index, 2);
+        assert_eq!(plan[1].video_path, "/tmp/c.mp4");
+    }
+
+    #[test]
+    fn build_plan_on_rejects_duplicate_index() {
+        let mons = vec![mon(0, 0, 1920, 1080), mon(1920, 0, 1920, 1080)];
+        let s = span_of(&mons);
+        let src = VideoSource::On(vec![
+            (0, "/tmp/a.mp4".to_string()),
+            (0, "/tmp/b.mp4".to_string()),   // duplicate index 0
+        ]);
+        assert!(build_plan(&src, &mons, &s).is_err());
+    }
+
+    // --------------------------------------------------------------
+    // validate_plan
+    // --------------------------------------------------------------
+
+    #[test]
+    fn validate_plan_rejects_out_of_range_monitor() {
+        let mons = vec![mon(0, 0, 1920, 1080)];
+        let plan = vec![WindowPlan {
+            monitor_index: 5,       // only 1 monitor exists
+            video_path: existing_path(),
+            crop: None,
+        }];
+        assert!(validate_plan(&plan, &mons).is_err());
+    }
+
+    #[test]
+    fn validate_plan_rejects_missing_video() {
+        let mons = vec![mon(0, 0, 1920, 1080)];
+        let plan = vec![WindowPlan {
+            monitor_index: 0,
+            video_path: "/nonexistent/path/to/video.mp4".to_string(),
+            crop: None,
+        }];
+        assert!(validate_plan(&plan, &mons).is_err());
+    }
+
+    #[test]
+    fn validate_plan_accepts_valid() {
+        let mons = vec![mon(0, 0, 1920, 1080)];
+        let plan = vec![WindowPlan {
+            monitor_index: 0,
+            video_path: existing_path(),
+            crop: None,
+        }];
+        assert!(validate_plan(&plan, &mons).is_ok());
+    }
 }
