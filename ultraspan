@@ -4,7 +4,7 @@ set -u
 # ============================================
 # Ultraspan - Ultimate Multi-Monitor Wallpaper Utility
 # ============================================
-# Version 6.2.0
+# Version 6.2.1
 # ============================================
 
 # ----------------------------------------------------------------------
@@ -92,6 +92,13 @@ _launch_daemon_hardened() {
 
     # Clear any stale PID file so we don't pick up an old daemon's PID.
     rm -f "/run/user/$UID/ultraspan/video-daemon.pid"
+
+    # Reset volume to 0 on each new video session (fresh start). Users who
+    # want the last-set volume to persist across video changes can set
+    # `video_volume_reset_on_switch=false` in ~/.config/ultraspan/config.
+    if [[ "${CONFIG[video_volume_reset_on_switch]:-true}" != "false" ]]; then
+        update_config video_volume 0
+    fi
 
     if ! command -v systemd-run >/dev/null 2>&1; then
         "$daemon" "$@" >/dev/null 2>&1 &
