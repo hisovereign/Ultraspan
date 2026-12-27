@@ -65,3 +65,15 @@ jobs:
       - name: Run ESLint
         working-directory: ultraspan@hisovereign
         run: npm run lint
+
+  rust-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run cargo test
+        working-directory: code-named_lightning-bug
+        run: cargo test --release
