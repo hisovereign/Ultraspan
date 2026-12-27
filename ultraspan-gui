@@ -379,6 +379,16 @@ def _add_tooltip_above(widget, text: str):
     motion.connect('leave', lambda _c: popover.popdown())
     widget.add_controller(motion)
 
+    # Pop the tooltip down when the widget becomes insensitive — the
+    # motion 'leave' event doesn't fire once a widget is insensitive,
+    # so a tooltip shown at the moment of set_sensitive(False) would
+    # otherwise stay visible (e.g. clicking Stop hides the button via
+    # _update_service_status, but the tooltip never pops down).
+    def _on_sensitive_change(w, _pspec):
+        if not w.get_sensitive():
+            popover.popdown()
+    widget.connect('notify::sensitive', _on_sensitive_change)
+
     return label
 
 
