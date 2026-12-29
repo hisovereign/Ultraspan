@@ -20,7 +20,7 @@ import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 gi.require_version('Pango', '1.0')
-from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango, GdkX11
 
 GTK = {
     'Gtk': Gtk, 'Gio': Gio, 'GLib': GLib, 'Adw': Adw,
@@ -566,7 +566,7 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
             return not _walk(self.wallpapers_page)
 
         # The clamp may not exist until the page is realized; retry for 2s
-        GTK['GLib'].timeout_add(100, _try)
+        GTK['GLib'].timeout_add(50, _try)
 
     # ------------------------------------------------------------------
     # Window skeleton
@@ -2449,18 +2449,38 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
                 media.set_loop(True)
                 media.set_volume(self.config.get_int('gui_bg_volume') / 100.0)
 
-                # Workaround: GTK 4.18 (Mint 27 / Ubuntu 26.04) ignores
-                # set_loop(True) after the first EOS on GStreamer-backed
-                # MediaFile streams. The ended signal still fires — restart
-                # playback from the handler.
-                def _on_media_ended(m, _pspec):
+                # GTK 4.18 (Mint 27): notify::ended never fires AND
+                # get_timestamp() stays stuck at duration after EOS —
+                # it doesn't reset to 0 after seek(0). So we can't
+                # trust "ts >= dur" alone (it fires every poll → video
+                # restarts every 500ms → visible hitch). Add a duration
+                # guard: don't restart until at least one full video
+                # length has passed since the last restart.
+                _poll_state = {'last_restart_us': 0}
+
+                def _poll_media(m, path):
+                    if getattr(self, '_current_bg_path', None) != path:
+                        return False
                     try:
-                        if m.get_ended():
+                        ended = bool(m.get_ended())
+                        if not ended:
+                            dur = m.get_duration()
+                            ts = m.get_timestamp()
+                            if dur > 0 and ts > 0 and ts >= dur - 50_000:
+                                now_us = GLib.get_monotonic_time()
+                                # Only restart after full playthrough (1.05x for safety)
+                                if now_us - _poll_state['last_restart_us'] > int(dur * 1.05):
+                                    ended = True
+                        if ended:
+                            print("[bg] poll restart", file=sys.stderr)
                             m.seek(0)
                             m.set_playing(True)
-                    except Exception:
-                        pass
-                media.connect('notify::ended', _on_media_ended)
+                            _poll_state['last_restart_us'] = GLib.get_monotonic_time()
+                    except Exception as e:
+                        print(f"[bg] poll failed: {e}", file=sys.stderr)
+                    return True
+
+                GTK['GLib'].timeout_add(100, _poll_media, media, path)
 
                 media.set_playing(True)
                 self._bg_picture.set_paintable(media)
@@ -3339,6 +3359,7 @@ def _set_video_all_audio(enabled: bool) -> None:
 
 
 def _open_sound_dialog(app) -> None:
+    app._dialog_open = True
     # Hide popup first
     for w in app.get_windows():
         w.set_visible(False)
@@ -3444,7 +3465,19 @@ def _popup_run_action(action: str, app) -> None:
     if action == "toggle-play":
         _send_toggle_signal()
     elif action == "stop-video":
-        subprocess.Popen(["ultraspan", "stop-video"])
+        # subprocess.Popen spawns a child in the popup's systemd cgroup
+        # and returns immediately — the popup's own exit (app.quit) then
+        # triggers cgroup cleanup that kills the child before ultraspan
+        # can reach the daemon. os.kill is a synchronous syscall: the
+        # SIGTERM is delivered to the daemon before the cgroup is torn
+        # down. Same pattern as _send_toggle_signal.
+        import signal
+        try:
+            with open(VIDEO_PID_FILE) as pf:
+                pid = int(pf.read().strip())
+            os.kill(pid, signal.SIGTERM)
+        except (OSError, ValueError):
+            pass
     elif action.startswith("opacity-"):
         percent = int(action.split("-")[1])
         _set_opacity_on_video_windows(percent)
@@ -3634,7 +3667,53 @@ def _popup_activate(app) -> None:
     box.append(_make_menu_row("settings", "preferences-system-symbolic", app))
 
     win.set_child(box)
-    box.set_opacity(0)
+    win.set_opacity(0)
+
+    # Try pre-map positioning: realize (creates X11 window but does NOT map),
+    # find the wid, move it, set type hints — then present. This avoids the
+    # visible flash at the WM's default position that happens when
+    # _NET_WM_WINDOW_OPACITY=0 isn't honored during the first frame on
+    # Mint 27's compositor. If any step fails, fall back to post-present
+    # positioning (current behavior — flash + move) which we know works
+    # on 22.3.
+    pre_map_ok = False
+    try:
+        win.realize()
+        import time as _t
+        pid = str(os.getpid())
+        for _attempt in range(20):
+            res = subprocess.run(
+                ['xdotool', 'search', '--pid', pid],
+                check=False, capture_output=True, text=True, timeout=2
+            )
+            wids = res.stdout.split()
+            if wids:
+                for wid in wids:
+                    subprocess.run(['xdotool', 'windowmove', wid,
+                                    str(int(x)), str(int(y))],
+                                   check=False, timeout=2)
+                    subprocess.run([
+                        'xprop', '-id', wid,
+                        '-f', '_NET_WM_STATE', '32a',
+                        '-set', '_NET_WM_STATE',
+                        '_NET_WM_STATE_SKIP_TASKBAR,_NET_WM_STATE_SKIP_PAGER'
+                    ], check=False, timeout=2)
+                    subprocess.run([
+                        'xprop', '-id', wid,
+                        '-f', '_NET_WM_WINDOW_TYPE', '32a',
+                        '-set', '_NET_WM_WINDOW_TYPE',
+                        '_NET_WM_WINDOW_TYPE_POPUP_MENU'
+                    ], check=False, timeout=2)
+                pre_map_ok = True
+                print(f"[popup] pre-map positioning succeeded: {wids}", file=sys.stderr)
+                break
+            _t.sleep(0.01)
+        if not pre_map_ok:
+            print("[popup] pre-map: no window found before present; "
+                  "falling back to post-map", file=sys.stderr)
+    except Exception as e:
+        print(f"[popup] pre-map setup failed: {e}", file=sys.stderr)
+
     win.present()
 
     # Move the popup after it maps via xdotool as a WM workaround
@@ -3653,6 +3732,15 @@ def _popup_activate(app) -> None:
                 wids = res.stdout.split()
                 if wids:
                     for wid in wids:
+                        # Set skip-taskbar + skip-pager first — as soon as
+                        # the wid is known — so the panel doesn't show a
+                        # transient "application loading" entry.
+                        subprocess.run([
+                            'xprop', '-id', wid,
+                            '-f', '_NET_WM_STATE', '32a',
+                            '-set', '_NET_WM_STATE',
+                            '_NET_WM_STATE_SKIP_TASKBAR,_NET_WM_STATE_SKIP_PAGER'
+                        ], check=False, timeout=2)
                         subprocess.run([
                             'xprop', '-id', wid,
                             '-f', '_NET_WM_WINDOW_TYPE', '32a',
@@ -3668,23 +3756,54 @@ def _popup_activate(app) -> None:
                 pass
             time.sleep(0.03)
         # Reveal after move + a short settle for GTK to finish CSD / layout
-        GTK['GLib'].idle_add(lambda: box.set_opacity(1) or False)
-    threading.Thread(target=_move_popup, daemon=True).start()
+        def _reveal():
+            print("[popup] setting opacity=1", file=sys.stderr)
+            win.set_opacity(1)
+            return False
+        GTK['GLib'].idle_add(_reveal)
+    if pre_map_ok:
+        # Pre-map already handled position + type; just reveal the window
+        # once it has been mapped (next idle cycle).
+        def _reveal_pre():
+            print("[popup] reveal (pre-map path)", file=sys.stderr)
+            win.set_opacity(1)
+            return False
+        GTK['GLib'].idle_add(_reveal_pre)
+    else:
+        threading.Thread(target=_move_popup, daemon=True).start()
 
-    # Dismiss on focus loss. Guarded with _was_active so an early
-    # not-active notification (before the WM focuses the popup) doesn't
-    # immediately close it — that was the original 0.1s flash bug.
+    import time as _time
     def _on_active(w, p):
         if w.is_active():
             w._was_active = True
+            if getattr(w, '_quit_timeout_id', None):
+                GLib.source_remove(w._quit_timeout_id)
+                w._quit_timeout_id = None
+            if getattr(w, '_first_active_at', None) is None:
+                w._first_active_at = _time.time()
         elif getattr(w, '_was_active', False):
-            # Don't quit if the file dialog is currently open — the
-            # dialog itself takes focus, which fires is-active=False
-            # on the popup. Without this guard the app exits and the
-            # dialog dies with it.
             if getattr(app, '_dialog_open', False):
                 return
-            app.quit()
+            # After the popup has been stably active for >500ms, a focus
+            # loss is a real offclick — quit immediately (no grace delay).
+            # Within the first 500ms, apply the grace timeout to survive
+            # the initial focus bounce from _NET_WM_WINDOW_TYPE_POPUP_MENU.
+            elapsed = _time.time() - getattr(w, '_first_active_at', _time.time())
+            if elapsed > 0.5:
+                print("[popup] offclick (stable) — quit immediate", file=sys.stderr)
+                app.quit()
+            else:
+                if getattr(w, '_quit_timeout_id', None):
+                    return
+                def _do_quit():
+                    w._quit_timeout_id = None
+                    if getattr(app, '_dialog_open', False):
+                        return False
+                    if not w.is_active():
+                        print("[popup] quitting after focus-loss timeout", file=sys.stderr)
+                        app.quit()
+                    return False
+                w._quit_timeout_id = GLib.timeout_add(500, _do_quit)
     win.connect('notify::is-active', _on_active)
 
     key_ctrl = Gtk.EventControllerKey.new()
