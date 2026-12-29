@@ -20,7 +20,7 @@ import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 gi.require_version('Pango', '1.0')
-from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango, GdkX11
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
 GTK = {
     'Gtk': Gtk, 'Gio': Gio, 'GLib': GLib, 'Adw': Adw,
