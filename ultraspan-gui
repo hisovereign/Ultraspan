@@ -2,7 +2,7 @@
 # ============================================
 # Ultraspan GTK GUI
 # ============================================
-# Version 1.7.0
+# Version 1.7.1
 # ============================================
 
 from __future__ import annotations
@@ -2104,15 +2104,6 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
         self.config.set('fullscreen_grace_seconds', str(val))
         self._run_ultraspan_async(["set-config", "fullscreen_grace_seconds", str(val)])
 
-    def _on_click_relower_toggled(self, row, *args) -> None:
-        if getattr(self, '_updating_widgets', False):
-            return
-        val = row.get_active()
-        try:
-            write_daemon_config({'click_relower': 'true' if val else 'false'})
-        except OSError as e:
-            print(f"Failed to write daemon config: {e}", file=sys.stderr)
-
     def _on_choose_folder_clicked(self, btn) -> None:
         gtk = GTK
         dialog = gtk['Gtk'].FileDialog.new()
@@ -2457,6 +2448,20 @@ class UltraspanWindow(GTK['Adw'].ApplicationWindow):
                 media = GTK['Gtk'].MediaFile.new_for_filename(path)
                 media.set_loop(True)
                 media.set_volume(self.config.get_int('gui_bg_volume') / 100.0)
+
+                # Workaround: GTK 4.18 (Mint 27 / Ubuntu 26.04) ignores
+                # set_loop(True) after the first EOS on GStreamer-backed
+                # MediaFile streams. The ended signal still fires — restart
+                # playback from the handler.
+                def _on_media_ended(m, _pspec):
+                    try:
+                        if m.get_ended():
+                            m.seek(0)
+                            m.set_playing(True)
+                    except Exception:
+                        pass
+                media.connect('notify::ended', _on_media_ended)
+
                 media.set_playing(True)
                 self._bg_picture.set_paintable(media)
                 self._bg_media = media
