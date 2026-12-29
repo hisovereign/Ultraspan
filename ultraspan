@@ -4,7 +4,7 @@ set -u
 # ============================================
 # Ultraspan - Ultimate Multi-Monitor Wallpaper Utility
 # ============================================
-# Version 6.2.1
+# Version 6.2.2
 # ============================================
 
 # ----------------------------------------------------------------------
@@ -647,14 +647,29 @@ _apply_wallpaper_backend() {
             encoded_path="$(url_encode "$cache_file")"
             local uri="file://$encoded_path"
             log "INFO" "gsettings URI: $uri"
-            gsettings set org.cinnamon.desktop.background picture-uri "$uri" || {
-                log "ERROR" "gsettings picture-uri failed"
-                return 1
-            }
-            gsettings set org.cinnamon.desktop.background picture-options "spanned" || {
-                log "ERROR" "gsettings picture-options failed"
-                return 1
-            }
+            # Cinnamon 6.8+ (Mint 27) replaced picture-uri/picture-options
+            # with background-mode + picture-uri-list. Detect which schema
+            # is active — Mint 22.3 doesn't have background-mode.
+            if gsettings list-keys org.cinnamon.desktop.background 2>/dev/null | grep -qx 'background-mode'; then
+                gsettings set org.cinnamon.desktop.background background-mode 'spanned' || {
+                    log "ERROR" "gsettings background-mode failed"
+                    return 1
+                }
+                gsettings set org.cinnamon.desktop.background picture-uri-list \
+                    "[{'picture-uri': <'$uri'>, 'picture-options': <'zoom'>, 'color-shading-type': <'solid'>, 'primary-color': <'#000000'>, 'secondary-color': <'#000000'>}]" || {
+                    log "ERROR" "gsettings picture-uri-list failed"
+                    return 1
+                }
+            else
+                gsettings set org.cinnamon.desktop.background picture-uri "$uri" || {
+                    log "ERROR" "gsettings picture-uri failed"
+                    return 1
+                }
+                gsettings set org.cinnamon.desktop.background picture-options "spanned" || {
+                    log "ERROR" "gsettings picture-options failed"
+                    return 1
+                }
+            fi
             ;;
     esac
     log "INFO" "Wallpaper applied successfully."
@@ -687,9 +702,9 @@ _create_background_canvas() {
     local canvas
     canvas="$(mktemp --suffix=.png)" || { log "ERROR" "Cannot create canvas"; return 1; }
     if [[ "${CONFIG[bg_type]}" == "blur" ]]; then
-        $IM_CMD "$first_image" -resize "${TOTAL_WIDTH}x${TOTAL_HEIGHT}^" -gravity center -extent "${TOTAL_WIDTH}x${TOTAL_HEIGHT}" -blur "0x${CONFIG[blur]}" "$canvas"
+        $IM_CMD "$first_image" -resize "${TOTAL_WIDTH}x${TOTAL_HEIGHT}^" -gravity center -extent "${TOTAL_WIDTH}x${TOTAL_HEIGHT}" -blur "0x${CONFIG[blur]}" PNG32:"$canvas"
     else
-        $IM_CMD -size "${TOTAL_WIDTH}x${TOTAL_HEIGHT}" "xc:${CONFIG[color]}" "$canvas"
+        $IM_CMD -size "${TOTAL_WIDTH}x${TOTAL_HEIGHT}" "xc:${CONFIG[color]}" PNG32:"$canvas"
     fi
     echo "$canvas"
     return 0
@@ -743,13 +758,13 @@ _compose_per_monitor_canvas() {
         img_h="$($IM_IDENTIFY -format "%h" "$proc")"
 
         if [[ "$mode" == "zoom" ]]; then
-            $IM_CMD "$canvas" "$proc" -gravity NorthWest -geometry +"${mon_x}"+"${mon_y}" -composite "$canvas"
+            $IM_CMD PNG32:"$canvas" "$proc" -gravity NorthWest -geometry +"${mon_x}"+"${mon_y}" -composite PNG32:"$canvas.new" && mv "$canvas.new" "$canvas"
         else
             local offset_x=$(( mon_x + (mon_w - img_w) / 2 ))
             local offset_y=$(( mon_y + (mon_h - img_h) / 2 ))
             (( offset_x < mon_x )) && offset_x="$mon_x"
             (( offset_y < mon_y )) && offset_y="$mon_y"
-            $IM_CMD "$canvas" "$proc" -gravity NorthWest -geometry +"${offset_x}+${offset_y}" -composite "$canvas"
+            $IM_CMD PNG32:"$canvas" "$proc" -gravity NorthWest -geometry +"${offset_x}+${offset_y}" -composite PNG32:"$canvas.new" && mv "$canvas.new" "$canvas"
         fi
         rm -f "$proc"
     done
@@ -784,7 +799,7 @@ _generate_per_monitor_wallpaper() {
     readarray -t processed < <(_process_monitor_images_parallel "$mode" "${imgs[@]}") || return 1
     _compose_per_monitor_canvas "$mode" "$bg_canvas" "${processed[@]}" || return 1
 
-    $IM_CMD "$bg_canvas" -quality 95 "$cache_file" || { log "ERROR" "Failed to write final image"; return 1; }
+    $IM_CMD "$bg_canvas" -colorspace sRGB -type TrueColor -quality 95 "$cache_file" || { log "ERROR" "Failed to write final image"; return 1; }
     rm -f "$bg_canvas"
     return 0
 }
@@ -818,8 +833,14 @@ _apply_per_monitor_backend() {
             local encoded_path
             encoded_path="$(url_encode "$cache_file")"
             local uri="file://$encoded_path"
-            gsettings set org.cinnamon.desktop.background picture-uri "$uri" || return 1
-            gsettings set org.cinnamon.desktop.background picture-options "spanned" || return 1
+            if gsettings list-keys org.cinnamon.desktop.background 2>/dev/null | grep -qx 'background-mode'; then
+                gsettings set org.cinnamon.desktop.background background-mode 'spanned' || return 1
+                gsettings set org.cinnamon.desktop.background picture-uri-list \
+                    "[{'picture-uri': <'$uri'>, 'picture-options': <'zoom'>, 'color-shading-type': <'solid'>, 'primary-color': <'#000000'>, 'secondary-color': <'#000000'>}]" || return 1
+            else
+                gsettings set org.cinnamon.desktop.background picture-uri "$uri" || return 1
+                gsettings set org.cinnamon.desktop.background picture-options "spanned" || return 1
+            fi
             ;;
     esac
     return 0
@@ -1272,7 +1293,7 @@ _build_mixed_canvas() {
     local bg_canvas
     if [[ -z "$first_static" ]]; then
         bg_canvas="$(mktemp --suffix=.png)" || return 1
-        $IM_CMD -size "${TOTAL_WIDTH}x${TOTAL_HEIGHT}" "xc:${CONFIG[color]}" "$bg_canvas" || {
+        $IM_CMD -size "${TOTAL_WIDTH}x${TOTAL_HEIGHT}" "xc:${CONFIG[color]}" PNG32:"$bg_canvas" || {
             rm -f "$bg_canvas"; return 1
         }
     else
@@ -1299,10 +1320,10 @@ _build_mixed_canvas() {
         local mon_h="${MONITOR_H[i]}"
 
         if [[ "$mode" == "zoom" ]]; then
-            $IM_CMD "$bg_canvas" "$proc_file" -gravity NorthWest \
+            $IM_CMD PNG32:"$bg_canvas" "$proc_file" -gravity NorthWest \
                 -geometry +"${mon_x}"+"${mon_y}" \
-                -composite "$bg_canvas" || {
-                rm -f "$bg_canvas" "$proc_file"
+                -composite PNG32:"$bg_canvas.new" && mv "$bg_canvas.new" "$bg_canvas" || {
+                rm -f "$bg_canvas" "$proc_file" "$bg_canvas.new"
                 return 1
             }
         else
@@ -1310,10 +1331,10 @@ _build_mixed_canvas() {
             local offset_y=$(( mon_y + (mon_h - img_h) / 2 ))
             (( offset_x < mon_x )) && offset_x="$mon_x"
             (( offset_y < mon_y )) && offset_y="$mon_y"
-            $IM_CMD "$bg_canvas" "$proc_file" -gravity NorthWest \
-                -geometry +"${offset_x}"+"${offset_y}" \
-                -composite "$bg_canvas" || {
-                rm -f "$bg_canvas" "$proc_file"
+            $IM_CMD PNG32:"$bg_canvas" "$proc_file" -gravity NorthWest \
+                -geometry +"${offset_x}+${offset_y}" \
+                -composite PNG32:"$bg_canvas.new" && mv "$bg_canvas.new" "$bg_canvas" || {
+                rm -f "$bg_canvas" "$proc_file" "$bg_canvas.new"
                 return 1
             }
         fi
