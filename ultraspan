@@ -29,7 +29,7 @@ CONFIG[video_slice_fps]=30
 CONFIG[video_slice_crf]=18
 CONFIG[fullscreen_grace_seconds]=5
 
-VERSION="6.1.0"
+VERSION="6.2.2"
 CONFIG_DIR="${HOME}/.config/ultraspan"
 CONFIG_FILE="${CONFIG_DIR}/config"
 CACHE_DIR="${HOME}/.cache/ultraspan"
@@ -2091,7 +2091,7 @@ stop_daemon() {
 # ----------------------------------------------------------------------
 _diagnose_dependencies() {
     echo "Dependencies:"
-    for cmd in xrandr xprop gsettings md5sum bc ffmpeg systemd-run; do
+    for cmd in xrandr xprop gsettings md5sum bc ffmpeg systemd-run xdotool; do
         if command -v "$cmd" &>/dev/null; then
             echo "  ✅ $cmd"
         else
@@ -2142,12 +2142,41 @@ _diagnose_services() {
     fi
 }
 
+_diagnose_environment() {
+    echo "Environment:"
+    echo "  Session type:  ${XDG_SESSION_TYPE:-unknown}"
+    echo "  Desktop:       ${XDG_CURRENT_DESKTOP:-unknown}"
+    if command -v cinnamon &>/dev/null; then
+        echo "  Cinnamon:      $(cinnamon --version 2>/dev/null | head -1)"
+    fi
+    if command -v muffin &>/dev/null; then
+        echo "  Muffin:        $(muffin --version 2>/dev/null | head -1)"
+    fi
+
+    if gsettings list-keys org.cinnamon.desktop.background 2>/dev/null | grep -qx 'background-mode'; then
+        echo "  Background schema: new (background-mode + picture-uri-list, Cinnamon 6.8+)"
+        echo "    background-mode:  $(gsettings get org.cinnamon.desktop.background background-mode 2>/dev/null)"
+        echo "    picture-options:  $(gsettings get org.cinnamon.desktop.background picture-options 2>/dev/null)"
+    else
+        echo "  Background schema: legacy (picture-uri + picture-options)"
+        echo "    picture-options:  $(gsettings get org.cinnamon.desktop.background picture-options 2>/dev/null)"
+    fi
+
+    echo "  Video daemon:  ${CONFIG[video_daemon]:-not set}"
+    if [[ -n "${CONFIG[video_daemon]}" && -x "${CONFIG[video_daemon]}" ]]; then
+        local dver
+        dver="$("${CONFIG[video_daemon]}" --version 2>&1 | head -1)"
+        echo "  Video daemon version: ${dver:-unknown}"
+    fi
+}
+
 diagnose() {
     echo "=== Ultraspan Diagnose ==="
     echo "Version: $VERSION"
     echo "Bash: $BASH_VERSION"
     echo "ImageMagick: $($IM_CMD -version | head -1)"
     _diagnose_dependencies
+    _diagnose_environment
     _diagnose_config
     _diagnose_monitors || return 1
     _diagnose_services
