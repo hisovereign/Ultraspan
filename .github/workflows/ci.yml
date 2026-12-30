@@ -74,6 +74,17 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            code-named_lightning-bug/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('code-named_lightning-bug/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      
       - name: Install libmpv
         run: |
           sudo apt-get update
